@@ -476,15 +476,15 @@ std::vector<size_t> sequence_offsets(const std::vector<size_t>& lengths, size_t 
     return offsets;
 }
 
-ReadMatch find_read_match(const Bytes& data, const std::vector<size_t>& offsets,
-                         size_t read, const std::vector<SeedBucket>& seeds, AlignmentVotes& votes) {
-    const auto first = offsets[read], length = offsets[read + 1] - first;
+ReadMatch find_read_match(const uint8_t* child, size_t length, uint32_t read,
+                         const Bytes& references, const std::vector<size_t>& offsets,
+                         const std::vector<SeedBucket>& seeds, AlignmentVotes& votes) {
     votes.clear();
-    walk_seeds(data.data() + first, length, [&](uint64_t key, size_t pos) {
+    walk_seeds(child, length, [&](uint64_t key, size_t pos) {
         const auto& bucket = seeds[hash_context(key) & (seeds.size() - 1)];
         for (const auto& seed: bucket.hits) {
             if (seed.read && seed.key == key) {
-                votes.add(uint32_t(read + 1), seed.read - 1, int32_t(pos) - int32_t(seed.position));
+                votes.add(read, seed.read - 1, int32_t(pos) - int32_t(seed.position));
             }
         }
         return true;
@@ -502,9 +502,9 @@ ReadMatch find_read_match(const Bytes& data, const std::vector<size_t>& offsets,
         if (overlap <= best_saving + match_overhead) continue;
         size_t mismatches = 0;
         const size_t max_mismatches = (overlap - best_saving - match_overhead - 1) / 2;
-        const auto child_pos = first + child_start, parent_pos = offsets[parent] + parent_start;
+        const auto parent_pos = offsets[parent] + parent_start;
         for (size_t i = 0; i < overlap && mismatches <= max_mismatches; ++i) {
-            mismatches += data[child_pos + i] != data[parent_pos + i];
+            mismatches += child[child_start + i] != references[parent_pos + i];
         }
         if (mismatches <= max_mismatches) {
             best = {parent, child_start, parent_start, overlap, mismatches};
@@ -513,44 +513,35 @@ ReadMatch find_read_match(const Bytes& data, const std::vector<size_t>& offsets,
     }
     return best;
 }
+
+void index_read(std::vector<SeedBucket>& seeds, const uint8_t* data, size_t length, uint32_t reference) {
+    walk_seeds(data, length, [&](uint64_t key, size_t pos) {
+        if (pos % 8 == 0) {
+            seeds[hash_context(key) & (seeds.size() - 1)].insert({key, reference + 1, uint32_t(pos)});
+        }
+        return true;
+    });
 }
 
-Bytes encode_dna_matches(const Bytes& data, const std::vector<size_t>& lengths) {
-    auto offsets = sequence_offsets(lengths, data.size());
-    if (lengths.size() < 2 || data.empty()) return {};
-    std::vector<SeedBucket> seeds(size_t(1) << 17);
-    AlignmentVotes votes;
-    Bytes control, literals;
-    for (size_t read = 0; read < lengths.size(); ++read) {
-        const auto first = offsets[read], last = offsets[read + 1];
-        const auto match = find_read_match(data, offsets, read, seeds, votes);
-        if (match.overlap == 0) {
-            varint(control, 0);
-            literals.insert(literals.end(), data.begin() + first, data.begin() + last);
-        } else {
-            varint(control, read - match.parent);
-            varint(control, (match.child_start + match.parent_start) * 2 + (match.parent_start != 0));
-            varint(control, match.mismatches);
-            auto child = first + match.child_start, parent = offsets[match.parent] + match.parent_start;
-            literals.insert(literals.end(), data.begin() + first, data.begin() + child);
-            size_t next = 0;
-            for (size_t i = 0; i < match.overlap; ++i) {
-                if (data[child + i] != data[parent + i]) {
-                    varint(control, i - next);
-                    literals.push_back(data[child + i]);
-                    next = i + 1;
-                }
-            }
-            literals.insert(literals.end(), data.begin() + child + match.overlap, data.begin() + last);
+void store_read_delta(Bytes& control, Bytes& literals, const uint8_t* child, size_t length,
+                      const uint8_t* parent, const ReadMatch& match) {
+    varint(control, (match.child_start + match.parent_start) * 2 + (match.parent_start != 0));
+    varint(control, match.mismatches);
+    literals.insert(literals.end(), child, child + match.child_start);
+    child += match.child_start;
+    parent += match.parent_start;
+    size_t next = 0;
+    for (size_t i = 0; i < match.overlap; ++i) {
+        if (child[i] != parent[i]) {
+            varint(control, i - next);
+            literals.push_back(child[i]);
+            next = i + 1;
         }
-        walk_seeds(data.data() + first, lengths[read], [&](uint64_t key, size_t pos) {
-            if (pos % 8 == 0) {
-                seeds[hash_context(key) & (seeds.size() - 1)].insert({key, uint32_t(read + 1), uint32_t(pos)});
-            }
-            return true;
-        });
     }
-    Bytes transform;
+    literals.insert(literals.end(), child + match.overlap, child + (length - match.child_start));
+}
+
+Bytes pack_sequence_transform(Bytes transform, const Bytes& control, const Bytes& literals) {
     varint(transform, control.size());
     if (transform.size() + control.size() + literals.size() > max_block) return {};
     transform.reserve(transform.size() + control.size() + literals.size());
@@ -563,18 +554,94 @@ Bytes encode_dna_matches(const Bytes& data, const std::vector<size_t>& lengths) 
     return result;
 }
 
-Bytes decode_dna_matches(const Bytes& data, size_t size, const std::vector<size_t>& lengths) {
-    auto offsets = sequence_offsets(lengths, size);
+Bytes unpack_sequence_transform(const Bytes& data) {
     Cursor prefix(data);
     auto expanded = prefix.integer();
     require(expanded <= max_block, "read match data exceeds block limit");
     Bytes compressed(data.begin() + prefix.position(), data.end());
-    auto transform = decode_general(compressed, Codec::lzma, size_t(expanded));
+    return decode_general(compressed, Codec::lzma, size_t(expanded));
+}
+
+Bytes read_match_commands(Cursor& layout) {
+    auto size = layout.integer();
+    require(size <= max_block, "invalid read match control size");
+    auto text = layout.string(size_t(size));
+    return Bytes(text.begin(), text.end());
+}
+
+uint8_t complement(uint8_t c) {
+    switch (c) {
+        case 'A': return 'T'; case 'T': return 'A';
+        case 'C': return 'G'; case 'G': return 'C';
+        case 'a': return 't'; case 't': return 'a';
+        case 'c': return 'g'; case 'g': return 'c';
+        default: return c;
+    }
+}
+
+void copy_template(const uint8_t* parent, size_t length, size_t start, size_t count,
+                   uint8_t* destination, bool reverse) {
+    if (reverse) {
+        for (size_t i = 0; i < count; ++i) destination[i] = complement(parent[length - 1 - start - i]);
+    } else {
+        std::copy_n(parent + start, count, destination);
+    }
+}
+
+template<class CopyLiterals>
+void restore_read_delta(Cursor& control, Bytes& result, size_t first, size_t length,
+                        const uint8_t* parent, size_t parent_length, bool reverse, CopyLiterals copy_literals) {
+    const auto shift = control.integer();
+    auto child_shift = (shift & 1) ? 0 : shift / 2;
+    auto parent_shift = (shift & 1) ? shift / 2 : 0;
+    require(child_shift < length && parent_shift < parent_length, "invalid read match alignment");
+    size_t child_start = size_t(child_shift), parent_start = size_t(parent_shift);
+    size_t overlap = std::min(length - child_start, parent_length - parent_start);
+    auto mismatches = control.integer();
+    require(mismatches <= overlap, "invalid read match mismatch count");
+    size_t child = first + child_start;
+    copy_literals(first, child_start);
+    copy_template(parent, parent_length, parent_start, overlap, result.data() + child, reverse);
+    size_t next = 0;
+    for (uint64_t i = 0; i < mismatches; ++i) {
+        auto gap = control.integer();
+        require(gap < overlap - next, "invalid read match mismatch position");
+        next += size_t(gap);
+        copy_literals(child + next, 1);
+        ++next;
+    }
+    copy_literals(child + overlap, length - child_start - overlap);
+}
+}
+
+Bytes encode_dna_matches(const Bytes& data, const std::vector<size_t>& lengths) {
+    auto offsets = sequence_offsets(lengths, data.size());
+    if (lengths.size() < 2 || data.empty()) return {};
+    std::vector<SeedBucket> seeds(size_t(1) << 17);
+    AlignmentVotes votes;
+    Bytes control, literals;
+    for (size_t read = 0; read < lengths.size(); ++read) {
+        const auto first = offsets[read], last = offsets[read + 1];
+        const auto match = find_read_match(data.data() + first, lengths[read], uint32_t(read + 1),
+                                           data, offsets, seeds, votes);
+        if (match.overlap == 0) {
+            varint(control, 0);
+            literals.insert(literals.end(), data.begin() + first, data.begin() + last);
+        } else {
+            varint(control, read - match.parent);
+            store_read_delta(control, literals, data.data() + first, lengths[read],
+                             data.data() + offsets[match.parent], match);
+        }
+        index_read(seeds, data.data() + first, lengths[read], uint32_t(read));
+    }
+    return pack_sequence_transform({}, control, literals);
+}
+
+Bytes decode_dna_matches(const Bytes& data, size_t size, const std::vector<size_t>& lengths) {
+    auto offsets = sequence_offsets(lengths, size);
+    auto transform = unpack_sequence_transform(data);
     Cursor layout(transform);
-    auto control_size = layout.integer();
-    require(control_size <= transform.size() - layout.position(), "invalid read match control size");
-    auto control_text = layout.string(size_t(control_size));
-    Bytes commands(control_text.begin(), control_text.end());
+    auto commands = read_match_commands(layout);
     Cursor control(commands);
     size_t literal = layout.position();
     Bytes result(size);
@@ -592,29 +659,126 @@ Bytes decode_dna_matches(const Bytes& data, size_t size, const std::vector<size_
             continue;
         }
         const size_t parent = read - size_t(distance);
-        const auto shift = control.integer();
-        auto child_shift = (shift & 1) ? 0 : shift / 2;
-        auto parent_shift = (shift & 1) ? shift / 2 : 0;
-        require(child_shift < length && parent_shift < lengths[parent], "invalid read match alignment");
-        size_t child_start = size_t(child_shift), parent_start = size_t(parent_shift);
-        size_t overlap = std::min(length - child_start, lengths[parent] - parent_start);
-        auto mismatches = control.integer();
-        require(mismatches <= overlap, "invalid read match mismatch count");
-        size_t child = first + child_start;
-        copy_literals(first, child_start);
-        std::copy_n(result.begin() + offsets[parent] + parent_start, overlap, result.begin() + child);
-        size_t next = 0;
-        for (uint64_t i = 0; i < mismatches; ++i) {
-            auto gap = control.integer();
-            require(gap < overlap - next, "invalid read match mismatch position");
-            next += size_t(gap);
-            copy_literals(child + next, 1);
-            ++next;
-        }
-        copy_literals(child + overlap, length - child_start - overlap);
+        restore_read_delta(control, result, first, length, result.data() + offsets[parent],
+                           lengths[parent], false, copy_literals);
     }
     control.end();
     require(literal == transform.size(), "unexpected read match literals");
+    return result;
+}
+
+Bytes encode_dna_dictionary(const Bytes& data, const std::vector<size_t>& lengths) {
+    auto offsets = sequence_offsets(lengths, data.size());
+    if (lengths.size() < 2 || data.empty()) return {};
+    std::vector<size_t> order(lengths.size());
+    std::iota(order.begin(), order.end(), 0);
+    // Longer reads make better templates and may occur anywhere in the input.
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return lengths[a] > lengths[b]; });
+    std::vector<SeedBucket> seeds(size_t(1) << 17);
+    AlignmentVotes votes;
+    Bytes templates;
+    std::vector<size_t> template_offsets{0}, uses;
+    std::vector<ReadMatch> matches(lengths.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        size_t read = order[i], length = lengths[read];
+        if (length < seed_length) break;
+        const auto* sequence = data.data() + offsets[read];
+        auto match = find_read_match(sequence, length, uint32_t(i + 1), templates, template_offsets, seeds, votes);
+        if (match.overlap > length / 2) {
+            ++uses[match.parent / 2];
+            matches[read] = match;
+        } else if (length * 2 <= max_block - templates.size()) {
+            auto reference = uint32_t(template_offsets.size() - 1);
+            size_t start = templates.size();
+            templates.insert(templates.end(), sequence, sequence + length);
+            template_offsets.push_back(templates.size());
+            for (size_t j = length; j > 0; --j) templates.push_back(complement(sequence[j - 1]));
+            template_offsets.push_back(templates.size());
+            index_read(seeds, templates.data() + start, length, reference);
+            index_read(seeds, templates.data() + start + length, length, reference + 1);
+            uses.push_back(1);
+            matches[read] = {reference, 0, 0, length, 0};
+        }
+    }
+    size_t count = std::count_if(uses.begin(), uses.end(), [](size_t n) { return n > 1; });
+    if (!count) return {};
+    Bytes transform, control, literals;
+    varint(transform, count);
+    std::vector<size_t> ids(uses.size());
+    size_t id = 0;
+    for (size_t i = 0; i < uses.size(); ++i) {
+        if (uses[i] > 1) {
+            ids[i] = ++id;
+            varint(transform, template_offsets[2 * i + 1] - template_offsets[2 * i]);
+        }
+    }
+    for (size_t i = 0; i < uses.size(); ++i) {
+        if (ids[i]) transform.insert(transform.end(), templates.begin() + template_offsets[2 * i],
+                                      templates.begin() + template_offsets[2 * i + 1]);
+    }
+    for (size_t read = 0; read < lengths.size(); ++read) {
+        auto length = lengths[read];
+        const auto match = matches[read];
+        const auto* sequence = data.data() + offsets[read];
+        if (match.overlap == 0 || ids[match.parent / 2] == 0) {
+            varint(control, 0);
+            literals.insert(literals.end(), sequence, sequence + length);
+            continue;
+        }
+        size_t start = template_offsets[match.parent];
+        auto parent_length = template_offsets[match.parent + 1] - start;
+        bool exact = match.overlap == length && length == parent_length && match.mismatches == 0;
+        // One code carries the template ID, orientation and exact-copy flag.
+        varint(control, 1 + (ids[match.parent / 2] - 1) * 4 + (match.parent & 1) * 2 + exact);
+        if (!exact) store_read_delta(control, literals, sequence, length, templates.data() + start, match);
+    }
+    return pack_sequence_transform(std::move(transform), control, literals);
+}
+
+Bytes decode_dna_dictionary(const Bytes& data, size_t size, const std::vector<size_t>& lengths) {
+    auto offsets = sequence_offsets(lengths, size);
+    auto transform = unpack_sequence_transform(data);
+    Cursor layout(transform);
+    auto count = layout.integer();
+    require(count > 0 && count <= lengths.size(), "invalid sequence dictionary size");
+    std::vector<size_t> template_offsets{0};
+    for (uint64_t i = 0; i < count; ++i) {
+        auto length = layout.integer();
+        require(length > 0 && length <= size - template_offsets.back(), "invalid sequence template length");
+        template_offsets.push_back(template_offsets.back() + size_t(length));
+    }
+    auto references = layout.string(template_offsets.back());
+    auto commands = read_match_commands(layout);
+    Cursor control(commands);
+    Bytes result(size);
+    auto literal = layout.position();
+    auto copy_literals = [&](size_t destination, size_t n) {
+        require(n <= transform.size() - literal, "truncated sequence dictionary literals");
+        std::copy_n(transform.begin() + literal, n, result.begin() + destination);
+        literal += n;
+    };
+    for (size_t read = 0; read < lengths.size(); ++read) {
+        auto code = control.integer();
+        auto first = offsets[read], length = lengths[read];
+        if (code == 0) {
+            copy_literals(first, length);
+            continue;
+        }
+        --code;
+        auto id = code / 4;
+        require(id < count, "invalid sequence template reference");
+        bool reverse = (code & 2) != 0;
+        size_t start = template_offsets[size_t(id)], parent_length = template_offsets[size_t(id) + 1] - start;
+        const auto* parent = reinterpret_cast<const uint8_t*>(references.data() + start);
+        if (code & 1) {
+            require(length == parent_length, "invalid exact sequence template length");
+            copy_template(parent, parent_length, 0, length, result.data() + first, reverse);
+        } else {
+            restore_read_delta(control, result, first, length, parent, parent_length, reverse, copy_literals);
+        }
+    }
+    control.end();
+    require(literal == transform.size(), "unexpected sequence dictionary literals");
     return result;
 }
 

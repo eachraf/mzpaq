@@ -155,27 +155,31 @@ PackedBlock pack_block(const std::vector<Record>& records, const Options& option
     std::vector<size_t> lengths, read_lengths;
     for (const auto& r: records) {
         lengths.push_back(r.line[0].size() - 1);
-        if (options.match_reads || options.quality == Codec::quality_adaptive) read_lengths.push_back(r.line[1].size());
+        if (options.sequence != Codec::dna || options.quality == Codec::quality_adaptive) {
+            read_lengths.push_back(r.line[1].size());
+        }
     }
     Bytes payload;
     auto append_stream = [&](const Bytes& data, Codec codec) {
         require(data.size() <= max_block, "stream exceeds block limit");
+        const bool find_matches = codec == Codec::dna_match || codec == Codec::dna_dictionary;
         auto e = codec == Codec::quality_adaptive
             ? store_stream(data, codec, encode_quality(data, streams.sequence, read_lengths))
-            : pack(data, codec == Codec::dna_match ? Codec::dna : codec, options.level, lengths);
-        if (codec == Codec::dna_match) {
-            auto matched = encode_dna_matches(data, read_lengths);
-            if (!matched.empty() && matched.size() < e.bytes.size()) {
-                e.codec = codec;
-                e.bytes = std::move(matched);
+            : pack(data, find_matches ? Codec::dna : codec, options.level, lengths);
+        auto consider = [&](Codec candidate, Bytes bytes) {
+            if (!bytes.empty() && bytes.size() < e.bytes.size()) {
+                e.codec = candidate;
+                e.bytes = std::move(bytes);
             }
-        }
+        };
+        if (find_matches) consider(Codec::dna_match, encode_dna_matches(data, read_lengths));
+        if (codec == Codec::dna_dictionary) consider(codec, encode_dna_dictionary(data, read_lengths));
         payload.push_back(uint8_t(e.codec)); put64(payload, e.raw_size); put64(payload, e.bytes.size());
         payload.insert(payload.end(), e.bytes.begin(), e.bytes.end());
     };
     append_stream(streams.metadata, Codec::lzma);
     append_stream(streams.headers, options.headers);
-    append_stream(streams.sequence, options.match_reads ? Codec::dna_match : Codec::dna);
+    append_stream(streams.sequence, options.sequence);
     append_stream(streams.qualities, options.quality);
     require(payload.size() <= max_payload, "compressed block exceeds size limit");
     Bytes header; put32(header, block_tag); put64(header, raw.size());
@@ -204,13 +208,15 @@ DecodedBlock unpack_block(const Bytes& payload, const BlockInfo& info, unsigned 
         require(codec == Codec::raw ||
             (stream == 0 && codec == Codec::lzma) ||
             (stream == 1 && (codec == Codec::headers || (extended_codecs && codec == Codec::header_fields))) ||
-            (stream == 2 && (codec == Codec::dna || (extended_codecs && codec == Codec::dna_match))) ||
+            (stream == 2 && (codec == Codec::dna ||
+                            (extended_codecs && (codec == Codec::dna_match || codec == Codec::dna_dictionary)))) ||
             (stream == 3 && codec == quality), "unexpected stream codec");
         auto text = p.string(size_t(encoded_size)); Bytes encoded(text.begin(), text.end()), decoded;
         if (codec == Codec::headers) decoded = decode_headers(encoded, lengths);
         else if (codec == Codec::header_fields) decoded = decode_header_fields(encoded, size_t(n), lengths);
         else if (codec == Codec::dna) decoded = decode_dna(encoded, size_t(n), level);
         else if (codec == Codec::dna_match) decoded = decode_dna_matches(encoded, size_t(n), read_lengths);
+        else if (codec == Codec::dna_dictionary) decoded = decode_dna_dictionary(encoded, size_t(n), read_lengths);
         else if (codec == Codec::quality_adaptive) {
             require(n == s.sequence.size(), "quality size does not match sequence data");
             decoded = decode_quality(encoded, s.sequence, read_lengths);
@@ -286,9 +292,11 @@ void compress_file(const std::filesystem::path& input, const std::filesystem::pa
     require(options.quality == Codec::zpaq || options.quality == Codec::lzma ||
             options.quality == Codec::quality_adaptive, "invalid quality codec");
     require(options.headers == Codec::headers || options.headers == Codec::header_fields, "invalid header codec");
+    require(options.sequence == Codec::dna || options.sequence == Codec::dna_match ||
+            options.sequence == Codec::dna_dictionary, "invalid sequence codec");
     std::ifstream in(input, std::ios::binary); require(bool(in), "cannot open FASTQ: " + input.string());
     Output destination(output);
-    const bool new_codec = options.match_reads || options.headers == Codec::header_fields ||
+    const bool new_codec = options.sequence != Codec::dna || options.headers == Codec::header_fields ||
                            options.quality == Codec::quality_adaptive;
     Bytes header; append(header, "MZPAQCPP"); put32(header, new_codec ? 2 : 1);
     put32(header, options.level);

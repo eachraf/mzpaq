@@ -85,7 +85,7 @@ existing outputs.
 | --- | --- | --- |
 | `--quality zpaq\|lzma\|adaptive` | `zpaq` | Lossless quality-score codec. |
 | `--headers context\|fields` | `context` | Identifier compression. Choose `fields` to group repeated identifier fields. |
-| `--sequence context\|match` | `context` | Choose `match` to try encoding reads against earlier reads in each block. |
+| `--sequence context\|match\|dictionary` | `context` | Sequence codec selection. `dictionary` also tries shared templates within each block. |
 | `--level 1\|2\|3` | `2` | DNA compression level. |
 | `--block-size BYTES` | `8388608` | Target input block size, including record overhead. Accepts 1,024 to 67,108,864 bytes. |
 | `--threads N` | `1` | Maximum number of archive blocks to process concurrently. Takes a positive integer. |
@@ -116,6 +116,17 @@ per worker. This example uses a 32 MiB block budget.
 
 ```sh
 mzpaq compress reads.fastq reads.mzq --headers fields --quality adaptive --sequence match --block-size 33554432
+```
+
+The plant-compression branch also offers experimental `--sequence dictionary`.
+It tries templates from anywhere in the block, including reverse-complement
+matches. It preserves the FASTQ bytes and read order and keeps the smallest
+sequence stream from the context, match, and dictionary trials. The extra trial
+can increase compression time and memory use. Archives that use the dictionary
+codec require a build that supports it.
+
+```sh
+mzpaq compress reads.fastq reads.mzq --headers fields --quality adaptive --sequence dictionary --block-size 33554432
 ```
 
 ### Parallel processing

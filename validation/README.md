@@ -2,7 +2,7 @@
 
 Build MZPAQ and run the following commands from the project directory using
 Python 3.9 or later. The integration suite checks byte-for-byte FASTQ
-restoration, both quality codecs, all three DNA compression levels, invalid
+restoration, the quality and sequence codecs, invalid
 input, damaged archives, and output protection.
 
 ## Windows (PowerShell)
@@ -40,3 +40,22 @@ decompression, and checks the restored data against the sample's SHA-256 hash.
 The runner saves reports, logs, samples, and archives under
 `validation/runs/`. Both platforms record wall time and verify SHA-256 hashes.
 On Windows, `results.json` also includes peak working set and CPU time.
+
+## Compare sequence codecs
+
+On the plant-compression branch, `--compare-sequences` compares context, match,
+and dictionary mode on the same reads. It uses a 32 MiB block budget by default.
+The report includes sequence bits per base, whole-archive size, time, and
+SHA-256 verification. The sequence size includes dictionary and edit data.
+
+Windows PowerShell
+
+```powershell
+py -3 .\validation\benchmark.py --compare-sequences --input .\reads.fastq --sample-mib 128 --threads 3
+```
+
+Linux
+
+```sh
+python3 validation/benchmark.py --compare-sequences --input ./reads.fastq --sample-mib 128 --threads 3
+```

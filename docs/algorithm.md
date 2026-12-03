@@ -15,9 +15,9 @@ Each line can be up to 32 MiB, and each record can be up to 64 MiB.
 ## Archive compatibility
 
 MZPAQ reads version 1 and version 2 `.mzq` archives. Compression writes
-version 1 by default. Selecting `--headers fields`, `--quality adaptive`, or
-`--sequence match` writes version 2. Use a build that supports the selected
-option to read the archive. Use
+version 1 by default. Selecting `--headers fields`, `--quality adaptive`,
+`--sequence match`, or `--sequence dictionary` writes version 2. Use a build
+that supports the selected option to read the archive. Use
 `mzpaq test reads.mzq` to check that an archive can be decoded and passes its
 integrity checks. Use `mzpaq decompress reads.mzq restored.fastq` to restore it.
 

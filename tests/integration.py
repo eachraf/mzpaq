@@ -201,6 +201,44 @@ class Integration(unittest.TestCase):
         self.assertIn(blocks[0][2][2][0], (0, 2))
         run("test", fallback)
 
+    def test_sequence_dictionary_uses_later_templates_and_both_orientations(self):
+        rng = random.Random(157)
+        complement = bytes.maketrans(b"ACGTacgt", b"TGCAtgca")
+        content = bytearray()
+        for group in range(3):
+            template = bytes(rng.choices(b"ACGTacgtN", k=5000))
+            for i in range(50):
+                start = rng.randrange(0, len(template) - 220)
+                sequence = template[start:start + 220]
+                if i % 2:
+                    sequence = sequence.translate(complement)[::-1]
+                sequence = sequence[:59] + b"R" + sequence[60:]
+                content.extend(f"@copy:{group}:{i}\n".encode() + sequence + b"\r\n+\n" +
+                               b"I" * len(sequence) + b"\r\n")
+            content.extend(f"@template:{group}\n".encode() + template + b"\n+\n" +
+                           b"!" * len(template) + b"\n")
+        source = self.root / "dictionary.fastq"
+        matched = self.root / "template-baseline.mzq"
+        dictionary = self.root / "dictionary.mzq"
+        restored = self.root / "dictionary-restored.fastq"
+        source.write_bytes(content[:-1])
+        options = ("--quality", "adaptive", "--headers", "fields", "--threads", 3)
+        run("compress", source, matched, *options, "--sequence", "match")
+        run("compress", source, dictionary, *options, "--sequence", "dictionary")
+        blocks, _ = frames(dictionary.read_bytes())
+        self.assertTrue(any(streams[2][0] == 8 for _, _, streams in blocks))
+        self.assertLess(dictionary.stat().st_size, matched.stat().st_size)
+        run("test", dictionary, "--threads", 3)
+        run("decompress", dictionary, restored, "--threads", 3)
+        self.assertEqual(restored.read_bytes(), content[:-1])
+
+        source.write_bytes(b"@single\n" + b"ACGT" * 32 + b"\n+\n" + b"I" * 128)
+        fallback = self.root / "dictionary-fallback.mzq"
+        run("compress", source, fallback, "--sequence", "dictionary")
+        blocks, _ = frames(fallback.read_bytes())
+        self.assertIn(blocks[0][2][2][0], (0, 2))
+        run("test", fallback)
+
     def test_many_blocks_and_large_single_record(self):
         archive = self.roundtrip(fixture(40), block_size=1024, stem="blocks")
         blocks, _ = frames(archive.read_bytes())

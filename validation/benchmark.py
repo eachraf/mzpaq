@@ -26,7 +26,8 @@ import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
-CODECS = {0: "raw", 1: "header", 2: "dna", 3: "lzma", 4: "zpaq", 5: "header-fields", 6: "quality-adaptive", 7: "dna-match"}
+CODECS = {0: "raw", 1: "header", 2: "dna", 3: "lzma", 4: "zpaq", 5: "header-fields",
+          6: "quality-adaptive", 7: "dna-match", 8: "dna-dictionary"}
 
 
 def digest(path):
@@ -198,13 +199,14 @@ def save_report(run, result):
              f"Status: **{result['status']}**", "",
              "## Method", "",
              "Local source files were read without modification. Samples are deterministic prefixes of complete FASTQ records.",
-             "Each configuration was measured once, sequentially, with default MZPAQ block budget (8 MiB) and no concurrent benchmark jobs.",
+             f"Runs are sequential. MZPAQ used a {result['block_size']:,}-byte block budget and {result['threads']} workers.",
              "Wall time includes process startup and disk I/O; no cache flush or warmup was performed.",
              ("Peak RAM is the Windows peak working set for the child process."
               if os.name == "nt" else "Peak RAM and CPU time are unavailable on this platform."),
              "MiB means 1,048,576 bytes. Compression ratio = original bytes / archive bytes.",
-             "Baseline gzip/XZ input is supplied on standard input, avoiding original filename/timestamp metadata.",
-             "The MZPAQ quality mode 'lzma' uses LZMA2/XZ internally; 'xz-6' compresses the entire FASTQ with LZMA2.",
+             ("The sequence comparison uses field-grouped headers, adaptive quality scores, and DNA level 2."
+              if result["compare_sequences"] else
+              "The gzip and XZ baselines read from standard input, so they omit source filenames and timestamps."),
              "Timing figures are exploratory single-run observations, not publication-grade estimates.", "",
              "## Environment", "", f"- OS: {result['environment']['platform']}",
              f"- CPU: {result['environment']['processor']}",
@@ -220,13 +222,15 @@ def save_report(run, result):
     for name, sample in result["samples"].items():
         lines.append(f"- **{name}**: `{pathlib.Path(sample['source']).name}`")
     lines += ["", "## Measurements", "",
-              "| Sample | Configuration | Archive MiB | Ratio | Compress s | Decompress s | Compress MiB/s | Decompress MiB/s | Peak RAM C/D MiB | SHA-256 match |",
-              "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |"]
+              "| Sample | Configuration | Archive MiB | Ratio | Sequence bits/base | Compress s | Decompress s | Compress MiB/s | Decompress MiB/s | Peak RAM C/D MiB | SHA-256 match |",
+              "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |"]
     for row in result["measurements"]:
         c, d = row["compression"], row["decompression"]
+        bpb = row["sequence_bits_per_base"]
+        sequence = f"{bpb:.4f}" if bpb is not None else "N/A"
         memory = lambda r: f"{r['peak_working_set_bytes']/MIB:.1f}" if r["peak_working_set_bytes"] else "N/A"
         lines.append(f"| {row['sample']} | {row['configuration']} | {row['archive_bytes']/MIB:.3f} | "
-                     f"{row['ratio']:.3f}× | {c['wall_seconds']:.3f} | {d['wall_seconds']:.3f} | "
+                     f"{row['ratio']:.3f}× | {sequence} | {c['wall_seconds']:.3f} | {d['wall_seconds']:.3f} | "
                      f"{row['input_bytes']/MIB/c['wall_seconds']:.3f} | {row['input_bytes']/MIB/d['wall_seconds']:.3f} | "
                      f"{memory(c)} / {memory(d)} | {'PASS' if row['sha256_match'] else 'FAIL'} |")
     if "error" in result:
@@ -241,6 +245,9 @@ def save_report(run, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sample-mib", type=int, default=16)
+    parser.add_argument("--compare-sequences", action="store_true", help="compare context, match, and dictionary modes")
+    parser.add_argument("--block-size", type=int, help="MZPAQ block budget in bytes (8 MiB or 32 MiB in sequence comparison)")
+    parser.add_argument("--threads", type=int, default=1, help="MZPAQ worker count")
     default_exe = ROOT / ("build/mzpaq.exe" if os.name == "nt" else "build-linux/mzpaq")
     parser.add_argument("--exe", type=pathlib.Path, default=default_exe,
                         help="path to the MZPAQ executable (defaults to the platform build output)")
@@ -251,7 +258,16 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.sample_mib <= 1024:
         parser.error("--sample-mib must be between 1 and 1024")
-    for option, path in (("exe", args.exe), ("gzip", args.gzip), ("xz", args.xz)):
+    if args.block_size is None:
+        args.block_size = (32 if args.compare_sequences else 8) * MIB
+    if not 1024 <= args.block_size <= 64 * MIB:
+        parser.error("--block-size must be between 1024 and 67108864")
+    if args.threads < 1:
+        parser.error("--threads must be positive")
+    executable_options = [("exe", args.exe)]
+    if not args.compare_sequences:
+        executable_options.extend((("gzip", args.gzip), ("xz", args.xz)))
+    for option, path in executable_options:
         if path is None:
             path = find_tool(option)
         if path is None:
@@ -271,11 +287,18 @@ def main():
               "environment": {"platform": platform.platform(), "processor": os.environ.get("PROCESSOR_IDENTIFIER", platform.processor()),
                               "logical_cpus": os.cpu_count(), "python": sys.version},
               "executable": str(args.exe.resolve()), "executable_sha256": digest(args.exe),
-              "sample_budget_bytes": args.sample_mib * MIB, "repetitions": 1, "samples": {}, "measurements": []}
+              "sample_budget_bytes": args.sample_mib * MIB, "repetitions": 1, "samples": {}, "measurements": [],
+              "compare_sequences": args.compare_sequences, "block_size": args.block_size, "threads": args.threads}
     result["tool_versions"] = {}
-    for name, cmd in (("mzpaq", [args.exe, "--version"]), ("gzip", [args.gzip, "--version"]), ("xz", [args.xz, "--version"])):
-        process = subprocess.run(list(map(str, cmd)), capture_output=True, timeout=30, check=True)
-        result["tool_versions"][name] = process.stdout.decode(errors="replace").splitlines()[0]
+    for option, _ in executable_options:
+        process = subprocess.run([str(getattr(args, option)), "--version"], capture_output=True, timeout=30, check=True)
+        result["tool_versions"]["mzpaq" if option == "exe" else option] = process.stdout.decode(errors="replace").splitlines()[0]
+    if args.compare_sequences:
+        configs = [(f"mzpaq-{mode}", "adaptive", 2, mode) for mode in ("context", "match", "dictionary")]
+    else:
+        configs = (("mzpaq-zpaq-l2", "zpaq", 2, None), ("mzpaq-lzma-l2", "lzma", 2, None),
+                   ("mzpaq-lzma-l3", "lzma", 3, None), ("gzip-6", None, None, None), ("xz-6", None, None, None))
+    workers = ["--threads", args.threads] if args.threads != 1 else []
     try:
         for i, source in enumerate(sources):
             name = f"sample-{i+1}"
@@ -285,30 +308,34 @@ def main():
             result["samples"][name] = sample
             save_report(run, result)
             print(f"  {sample['records']} reads; {sample['sample_bytes']} bytes; lengths {sample['min_read_length']}..{sample['max_read_length']}", flush=True)
-            configs = (("mzpaq-zpaq-l2", "zpaq", 2), ("mzpaq-lzma-l2", "lzma", 2),
-                       ("mzpaq-lzma-l3", "lzma", 3), ("gzip-6", None, None), ("xz-6", None, None))
-            for config, quality, level in configs:
+            for config, quality, level, sequence in configs:
                 prefix = run / (name + "-" + config)
                 archive, restored = prefix.with_suffix(".archive"), prefix.with_suffix(".restored.fastq")
                 print(f"Starting {name} {config}", flush=True)
                 if quality:
-                    compression = measured([args.exe, "compress", sample_path, archive, "--quality", quality, "--level", level],
+                    options = ["--quality", quality, "--level", level, "--block-size", args.block_size]
+                    if sequence:
+                        options += ["--headers", "fields", "--sequence", sequence]
+                    compression = measured([args.exe, "compress", sample_path, archive, *options, *workers],
                                            prefix.with_suffix(".compress.log"))
-                    verification = measured([args.exe, "test", archive], prefix.with_suffix(".test.log"))
-                    decompression = measured([args.exe, "decompress", archive, restored], prefix.with_suffix(".decompress.log"))
+                    verification = measured([args.exe, "test", archive, *workers], prefix.with_suffix(".test.log"))
+                    decompression = measured([args.exe, "decompress", archive, restored, *workers],
+                                             prefix.with_suffix(".decompress.log"))
                     details = archive_stats(archive)
+                    dna = details["streams"]["dna"]
+                    bpb = 8 * dna["encoded_bytes"] / dna["decoded_bytes"] if dna["decoded_bytes"] else None
                 else:
                     exe = args.gzip if config == "gzip-6" else args.xz
                     compress_args = [exe, "-6", "-c"] if config == "gzip-6" else [exe, "-6", "-T1", "-c"]
                     compression = measured(compress_args, prefix.with_suffix(".compress.log"), output=archive, input_path=sample_path)
                     decompression = measured([exe, "-d", "-c"], prefix.with_suffix(".decompress.log"), output=restored, input_path=archive)
-                    verification, details = None, None
+                    verification, details, bpb = None, None, None
                 matches = digest(restored) == sample["sample_sha256"]
                 row = {"sample": name, "configuration": config, "input_bytes": sample["sample_bytes"],
                        "archive_bytes": archive.stat().st_size, "ratio": sample["sample_bytes"] / archive.stat().st_size,
                        "sha256_match": matches, "restored_sha256": digest(restored),
                        "compression": compression, "decompression": decompression,
-                       "verification": verification, "archive_details": details}
+                       "verification": verification, "archive_details": details, "sequence_bits_per_base": bpb}
                 result["measurements"].append(row)
                 save_report(run, result)
                 if not matches:

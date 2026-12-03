@@ -8,7 +8,7 @@ void help() {
     std::cout << "MZPAQ " << version << "\n"
         "Usage:\n"
         "  mzpaq compress INPUT.fastq OUTPUT.mzq [--quality zpaq|lzma|adaptive] [--headers context|fields]\n"
-        "                 [--sequence context|match] [--level 1|2|3] [--block-size BYTES] [--threads N]\n"
+        "                 [--sequence context|match|dictionary] [--level 1|2|3] [--block-size BYTES] [--threads N]\n"
         "  mzpaq decompress INPUT.mzq OUTPUT.fastq [--threads N]\n"
         "  mzpaq test INPUT.mzq [--threads N]\n"
         "  mzpaq --version\n\n"
@@ -63,8 +63,10 @@ int main(int argc, char** argv) {
                     mzpaq::require(value == "context" || value == "fields", "header codec must be context or fields");
                     options.headers = value == "context" ? mzpaq::Codec::headers : mzpaq::Codec::header_fields;
                 } else if (flag == "--sequence") {
-                    mzpaq::require(value == "context" || value == "match", "sequence mode must be context or match");
-                    options.match_reads = value == "match";
+                    if (value == "context") options.sequence = mzpaq::Codec::dna;
+                    else if (value == "match") options.sequence = mzpaq::Codec::dna_match;
+                    else if (value == "dictionary") options.sequence = mzpaq::Codec::dna_dictionary;
+                    else throw std::runtime_error("sequence mode must be context, match, or dictionary");
                 } else if (flag == "--level") {
                     auto n = number(value); mzpaq::require(n >= 1 && n <= 3, "level must be 1, 2, or 3"); options.level = unsigned(n);
                 } else if (flag == "--block-size") options.block_size = number(value);
