@@ -230,6 +230,96 @@ Bytes decode_headers(const Bytes& data, const std::vector<size_t>& lengths) {
     }
     return out;
 }
+
+namespace {
+constexpr size_t header_columns = 16;
+
+bool decimal_digit(uint8_t byte) { return byte >= '0' && byte <= '9'; }
+}
+
+Bytes encode_header_fields(const Bytes& data, const std::vector<size_t>& lengths) {
+    std::array<Bytes, header_columns> columns;
+    Bytes field_lengths;
+    size_t offset = 0;
+    for (size_t length: lengths) {
+        require(length <= data.size() - offset, "invalid header length");
+        const size_t end = offset + length;
+        for (size_t i = 0; offset < end && i < columns.size(); ++i) {
+            const size_t start = offset++;
+            // Keep the final column bounded by placing the remaining bytes in it.
+            if (i + 1 == columns.size()) {
+                offset = end;
+            } else {
+                const bool digits = decimal_digit(data[start]);
+                while (offset < end && decimal_digit(data[offset]) == digits) ++offset;
+            }
+            varint(field_lengths, offset - start);
+            columns[i].insert(columns[i].end(), data.begin() + start, data.begin() + offset);
+        }
+    }
+    require(offset == data.size(), "header size mismatch");
+    Bytes transposed;
+    varint(transposed, field_lengths.size());
+    for (const auto& column: columns) varint(transposed, column.size());
+    if (transposed.size() + field_lengths.size() + data.size() > max_block) return data;
+    transposed.reserve(transposed.size() + field_lengths.size() + data.size());
+    transposed.insert(transposed.end(), field_lengths.begin(), field_lengths.end());
+    for (const auto& column: columns) transposed.insert(transposed.end(), column.begin(), column.end());
+
+    Bytes result;
+    varint(result, transposed.size());
+    auto compressed = encode_general(transposed, Codec::lzma, 0);
+    result.insert(result.end(), compressed.begin(), compressed.end());
+    return result;
+}
+
+Bytes decode_header_fields(const Bytes& data, size_t size, const std::vector<size_t>& lengths) {
+    Cursor prefix(data);
+    auto expanded_size = prefix.integer();
+    require(expanded_size <= max_block, "header field data exceeds block limit");
+    Bytes compressed(data.begin() + prefix.position(), data.end());
+    auto transposed = decode_general(compressed, Codec::lzma, size_t(expanded_size));
+    Cursor layout(transposed);
+    auto field_lengths_size = layout.integer();
+    require(field_lengths_size <= size, "invalid header field lengths size");
+    std::array<size_t, header_columns> positions{}, ends{};
+    for (auto& length: ends) {
+        auto n = layout.integer();
+        require(n <= size, "invalid header column size");
+        length = size_t(n);
+    }
+    auto field_lengths_text = layout.string(size_t(field_lengths_size));
+    Bytes field_lengths(field_lengths_text.begin(), field_lengths_text.end());
+    size_t offset = layout.position();
+    require(transposed.size() - offset == size, "header field data size mismatch");
+    for (size_t i = 0; i < header_columns; ++i) {
+        require(ends[i] <= transposed.size() - offset, "invalid header column bounds");
+        positions[i] = offset;
+        offset += ends[i];
+        ends[i] = offset;
+    }
+    require(offset == transposed.size(), "unassigned header field data");
+
+    Cursor fields(field_lengths);
+    Bytes result;
+    result.reserve(size);
+    for (auto remaining: lengths) {
+        require(remaining <= size - result.size(), "invalid header length");
+        for (size_t i = 0; remaining && i < header_columns; ++i) {
+            auto n = fields.integer();
+            require(n > 0 && n <= remaining && n <= ends[i] - positions[i], "invalid header field length");
+            auto start = positions[i];
+            positions[i] += size_t(n);
+            result.insert(result.end(), transposed.begin() + start, transposed.begin() + positions[i]);
+            remaining -= size_t(n);
+        }
+        require(remaining == 0, "missing header fields");
+    }
+    fields.end();
+    require(result.size() == size, "header size mismatch");
+    return result;
+}
+
 Bytes encode_dna(const Bytes& data, unsigned level) {
     Bytes main, extra, cases; main.reserve(data.size()); cases.reserve(data.size());
     bool upper = false, lower = false, non_acgt = false;
@@ -278,6 +368,399 @@ Bytes decode_dna(const Bytes& data, size_t size, unsigned level) {
     }
     return main;
 }
+namespace {
+constexpr size_t seed_length = 12;
+constexpr uint64_t seed_base = 257;
+constexpr uint64_t seed_power() {
+    uint64_t power = 1;
+    for (size_t i = 1; i < seed_length; ++i) power *= seed_base;
+    return power;
+}
+
+template<class Visit>
+void walk_seeds(const uint8_t* data, size_t size, Visit visit) {
+    if (size < seed_length) return;
+    constexpr auto multiplier = seed_power();
+    uint64_t key = 0;
+    for (size_t i = 0; i < seed_length; ++i) key = key * seed_base + data[i];
+    for (size_t pos = 0; ; ++pos) {
+        if (!visit(key, pos) || pos + seed_length == size) break;
+        key = (key - data[pos] * multiplier) * seed_base + data[pos + seed_length];
+    }
+}
+
+struct Seed {
+    uint64_t key = 0;
+    uint32_t read = 0, position = 0;
+};
+
+struct SeedBucket {
+    std::array<Seed, 4> hits{};
+    size_t next = 0;
+
+    void insert(Seed seed) {
+        for (auto& hit: hits) {
+            if (hit.key == seed.key && hit.read == seed.read) {
+                hit.position = seed.position;
+                return;
+            }
+        }
+        hits[next] = seed;
+        next = (next + 1) % hits.size();
+    }
+};
+
+struct AlignmentCandidate {
+    uint32_t parent = 0, read = 0, votes = 0;
+    int32_t shift = 0;
+};
+
+// Reuse the voting table across reads. A different read number marks a free slot.
+class AlignmentVotes {
+    static constexpr size_t slots = 256;
+    std::array<AlignmentCandidate, slots> table_{};
+    std::array<uint16_t, slots> active_{};
+    size_t count_ = 0;
+public:
+    void clear() { count_ = 0; }
+
+    void add(uint32_t read, uint32_t parent, int32_t shift) {
+        uint64_t key = (uint64_t(parent) << 32) | uint32_t(shift);
+        size_t index = hash_context(key) & (slots - 1);
+        for (size_t probe = 0; probe < 8; ++probe, index = (index + 1) & (slots - 1)) {
+            auto& entry = table_[index];
+            if (entry.read != read) {
+                entry = {parent, read, 1, shift};
+                active_[count_++] = uint16_t(index);
+                return;
+            }
+            if (entry.parent == parent && entry.shift == shift) {
+                ++entry.votes;
+                return;
+            }
+        }
+    }
+
+    size_t rank(size_t limit) {
+        auto count = std::min(count_, limit);
+        std::partial_sort(active_.begin(), active_.begin() + count, active_.begin() + count_,
+            [&](uint16_t a, uint16_t b) {
+                const auto& left = table_[a];
+                const auto& right = table_[b];
+                if (left.votes != right.votes) return left.votes > right.votes;
+                if (left.parent != right.parent) return left.parent > right.parent;
+                if (std::abs(left.shift) != std::abs(right.shift)) {
+                    return std::abs(left.shift) < std::abs(right.shift);
+                }
+                return left.shift < right.shift;
+            });
+        return count;
+    }
+
+    const AlignmentCandidate& operator[](size_t index) const { return table_[active_[index]]; }
+};
+
+struct ReadMatch {
+    size_t parent = 0, child_start = 0, parent_start = 0, overlap = 0, mismatches = 0;
+};
+
+std::vector<size_t> sequence_offsets(const std::vector<size_t>& lengths, size_t size) {
+    std::vector<size_t> offsets;
+    offsets.reserve(lengths.size() + 1);
+    offsets.push_back(0);
+    for (auto length: lengths) {
+        require(length <= size - offsets.back(), "invalid sequence length");
+        offsets.push_back(offsets.back() + length);
+    }
+    require(offsets.back() == size, "sequence lengths do not match sequence data");
+    return offsets;
+}
+
+ReadMatch find_read_match(const Bytes& data, const std::vector<size_t>& offsets,
+                         size_t read, const std::vector<SeedBucket>& seeds, AlignmentVotes& votes) {
+    const auto first = offsets[read], length = offsets[read + 1] - first;
+    votes.clear();
+    walk_seeds(data.data() + first, length, [&](uint64_t key, size_t pos) {
+        const auto& bucket = seeds[hash_context(key) & (seeds.size() - 1)];
+        for (const auto& seed: bucket.hits) {
+            if (seed.read && seed.key == key) {
+                votes.add(uint32_t(read + 1), seed.read - 1, int32_t(pos) - int32_t(seed.position));
+            }
+        }
+        return true;
+    });
+    constexpr size_t candidate_limit = 12, match_overhead = 5;
+    auto candidates = votes.rank(candidate_limit);
+    size_t best_saving = 0;
+    ReadMatch best;
+    for (size_t candidate = 0; candidate < candidates && best_saving + match_overhead < length; ++candidate) {
+        const auto& alignment = votes[candidate];
+        size_t parent = alignment.parent;
+        size_t child_start = size_t(std::max(alignment.shift, 0));
+        size_t parent_start = size_t(std::max(-alignment.shift, 0));
+        size_t overlap = std::min(length - child_start, offsets[parent + 1] - offsets[parent] - parent_start);
+        if (overlap <= best_saving + match_overhead) continue;
+        size_t mismatches = 0;
+        const size_t max_mismatches = (overlap - best_saving - match_overhead - 1) / 2;
+        const auto child_pos = first + child_start, parent_pos = offsets[parent] + parent_start;
+        for (size_t i = 0; i < overlap && mismatches <= max_mismatches; ++i) {
+            mismatches += data[child_pos + i] != data[parent_pos + i];
+        }
+        if (mismatches <= max_mismatches) {
+            best = {parent, child_start, parent_start, overlap, mismatches};
+            best_saving = overlap - match_overhead - 2 * mismatches;
+        }
+    }
+    return best;
+}
+}
+
+Bytes encode_dna_matches(const Bytes& data, const std::vector<size_t>& lengths) {
+    auto offsets = sequence_offsets(lengths, data.size());
+    if (lengths.size() < 2 || data.empty()) return {};
+    std::vector<SeedBucket> seeds(size_t(1) << 17);
+    AlignmentVotes votes;
+    Bytes control, literals;
+    for (size_t read = 0; read < lengths.size(); ++read) {
+        const auto first = offsets[read], last = offsets[read + 1];
+        const auto match = find_read_match(data, offsets, read, seeds, votes);
+        if (match.overlap == 0) {
+            varint(control, 0);
+            literals.insert(literals.end(), data.begin() + first, data.begin() + last);
+        } else {
+            varint(control, read - match.parent);
+            varint(control, (match.child_start + match.parent_start) * 2 + (match.parent_start != 0));
+            varint(control, match.mismatches);
+            auto child = first + match.child_start, parent = offsets[match.parent] + match.parent_start;
+            literals.insert(literals.end(), data.begin() + first, data.begin() + child);
+            size_t next = 0;
+            for (size_t i = 0; i < match.overlap; ++i) {
+                if (data[child + i] != data[parent + i]) {
+                    varint(control, i - next);
+                    literals.push_back(data[child + i]);
+                    next = i + 1;
+                }
+            }
+            literals.insert(literals.end(), data.begin() + child + match.overlap, data.begin() + last);
+        }
+        walk_seeds(data.data() + first, lengths[read], [&](uint64_t key, size_t pos) {
+            if (pos % 8 == 0) {
+                seeds[hash_context(key) & (seeds.size() - 1)].insert({key, uint32_t(read + 1), uint32_t(pos)});
+            }
+            return true;
+        });
+    }
+    Bytes transform;
+    varint(transform, control.size());
+    if (transform.size() + control.size() + literals.size() > max_block) return {};
+    transform.reserve(transform.size() + control.size() + literals.size());
+    transform.insert(transform.end(), control.begin(), control.end());
+    transform.insert(transform.end(), literals.begin(), literals.end());
+    Bytes result;
+    varint(result, transform.size());
+    auto encoded = encode_general(transform, Codec::lzma, 0);
+    result.insert(result.end(), encoded.begin(), encoded.end());
+    return result;
+}
+
+Bytes decode_dna_matches(const Bytes& data, size_t size, const std::vector<size_t>& lengths) {
+    auto offsets = sequence_offsets(lengths, size);
+    Cursor prefix(data);
+    auto expanded = prefix.integer();
+    require(expanded <= max_block, "read match data exceeds block limit");
+    Bytes compressed(data.begin() + prefix.position(), data.end());
+    auto transform = decode_general(compressed, Codec::lzma, size_t(expanded));
+    Cursor layout(transform);
+    auto control_size = layout.integer();
+    require(control_size <= transform.size() - layout.position(), "invalid read match control size");
+    auto control_text = layout.string(size_t(control_size));
+    Bytes commands(control_text.begin(), control_text.end());
+    Cursor control(commands);
+    size_t literal = layout.position();
+    Bytes result(size);
+    auto copy_literals = [&](size_t destination, size_t count) {
+        require(count <= transform.size() - literal, "truncated read match literals");
+        std::copy_n(transform.begin() + literal, count, result.begin() + destination);
+        literal += count;
+    };
+    for (size_t read = 0; read < lengths.size(); ++read) {
+        auto distance = control.integer();
+        require(distance <= read, "invalid read match distance");
+        const size_t first = offsets[read], length = lengths[read];
+        if (distance == 0) {
+            copy_literals(first, length);
+            continue;
+        }
+        const size_t parent = read - size_t(distance);
+        const auto shift = control.integer();
+        auto child_shift = (shift & 1) ? 0 : shift / 2;
+        auto parent_shift = (shift & 1) ? shift / 2 : 0;
+        require(child_shift < length && parent_shift < lengths[parent], "invalid read match alignment");
+        size_t child_start = size_t(child_shift), parent_start = size_t(parent_shift);
+        size_t overlap = std::min(length - child_start, lengths[parent] - parent_start);
+        auto mismatches = control.integer();
+        require(mismatches <= overlap, "invalid read match mismatch count");
+        size_t child = first + child_start;
+        copy_literals(first, child_start);
+        std::copy_n(result.begin() + offsets[parent] + parent_start, overlap, result.begin() + child);
+        size_t next = 0;
+        for (uint64_t i = 0; i < mismatches; ++i) {
+            auto gap = control.integer();
+            require(gap < overlap - next, "invalid read match mismatch position");
+            next += size_t(gap);
+            copy_literals(child + next, 1);
+            ++next;
+        }
+        copy_literals(child + overlap, length - child_start - overlap);
+    }
+    control.end();
+    require(literal == transform.size(), "unexpected read match literals");
+    return result;
+}
+
+namespace {
+constexpr unsigned quality_symbols = 94;
+constexpr unsigned quality_group = 8;
+
+// Track sums for groups of symbols so coding never scans the whole alphabet.
+class QualityFrequencies {
+    std::array<uint16_t, quality_symbols> counts_{};
+    std::array<uint16_t, (quality_symbols + quality_group - 1) / quality_group> groups_{};
+    unsigned alphabet_size_, total_ = 0;
+
+    void add(unsigned symbol) {
+        ++counts_[symbol];
+        ++groups_[symbol / quality_group];
+        ++total_;
+        if (total_ < 4096) return;
+        total_ = 0;
+        groups_.fill(0);
+        for (unsigned i = 0; i < alphabet_size_; ++i) {
+            counts_[i] = (counts_[i] + 1) / 2;
+            groups_[i / quality_group] += counts_[i];
+            total_ += counts_[i];
+        }
+    }
+public:
+    explicit QualityFrequencies(unsigned alphabet_size): alphabet_size_(alphabet_size) {
+        for (unsigned i = 0; i < alphabet_size; ++i) add(i);
+    }
+
+    void encode(ArithmeticEncoder& coder, unsigned symbol) {
+        unsigned group = symbol / quality_group, low = 0;
+        for (unsigned i = 0; i < group; ++i) low += groups_[i];
+        for (unsigned i = group * quality_group; i < symbol; ++i) low += counts_[i];
+        coder.symbol(low, low + counts_[symbol], total_);
+        add(symbol);
+    }
+
+    unsigned decode(ArithmeticDecoder& coder) {
+        unsigned value = coder.target(total_), group = 0, low = 0;
+        while (value >= low + groups_[group]) low += groups_[group++];
+        unsigned symbol = group * quality_group;
+        while (value >= low + counts_[symbol]) low += counts_[symbol++];
+        coder.symbol(low, low + counts_[symbol], total_);
+        add(symbol);
+        return symbol;
+    }
+};
+
+enum class QualityContext: uint8_t { base, trend };
+
+template<class Step>
+void walk_qualities(const Bytes& sequence, const std::vector<size_t>& lengths, size_t limit,
+                    unsigned alphabet_size, QualityContext model, Step step) {
+    size_t pos = 0;
+    for (size_t length: lengths) {
+        unsigned previous = alphabet_size, earlier = alphabet_size;
+        const size_t end = pos + std::min(length, limit - pos);
+        for (; pos < end; ++pos) {
+            unsigned context;
+            if (model == QualityContext::base) {
+                context = previous * 5 + unsigned(base_code(sequence[pos]) + 1);
+            } else {
+                unsigned trend = earlier == alphabet_size ? 3 : previous < earlier ? 0 : previous == earlier ? 1 : 2;
+                context = previous * 4 + trend;
+            }
+            earlier = previous;
+            previous = step(pos, context);
+        }
+        if (pos == limit) break;
+    }
+    require(pos == limit, "quality lengths do not match sequence data");
+}
+
+size_t quality_contexts(unsigned alphabet_size, QualityContext model) {
+    return (alphabet_size + 1) * (model == QualityContext::base ? 5 : 4);
+}
+
+Bytes encode_quality_model(const Bytes& data, const Bytes& sequence, const std::vector<size_t>& lengths,
+                           const std::array<uint8_t, 256>& ranks, unsigned alphabet_size, size_t limit,
+                           QualityContext model) {
+    std::vector<QualityFrequencies> rows(quality_contexts(alphabet_size, model), QualityFrequencies(alphabet_size));
+    ArithmeticEncoder coder;
+    walk_qualities(sequence, lengths, limit, alphabet_size, model, [&](size_t pos, unsigned context) {
+        unsigned rank = ranks[data[pos]];
+        rows[context].encode(coder, rank);
+        return rank;
+    });
+    return coder.finish();
+}
+}
+
+Bytes encode_quality(const Bytes& data, const Bytes& sequence, const std::vector<size_t>& lengths) {
+    require(data.size() == sequence.size(), "quality size does not match sequence data");
+    if (data.empty()) return {};
+    std::array<uint8_t, 256> ranks{};
+    for (auto score: data) ranks[score] = 1;
+    Bytes alphabet;
+    for (unsigned score = 33; score <= 126; ++score) {
+        if (ranks[score]) {
+            ranks[score] = uint8_t(alphabet.size());
+            alphabet.push_back(uint8_t(score));
+        }
+    }
+    unsigned alphabet_size = unsigned(alphabet.size());
+    constexpr size_t sample_limit = 8192;
+    size_t sample_size = std::min(data.size(), sample_limit);
+    auto base = encode_quality_model(data, sequence, lengths, ranks, alphabet_size, sample_size, QualityContext::base);
+    auto trend = encode_quality_model(data, sequence, lengths, ranks, alphabet_size, sample_size, QualityContext::trend);
+    const auto model = base.size() < trend.size() ? QualityContext::base : QualityContext::trend;
+    auto encoded = sample_size == data.size()
+        ? (model == QualityContext::base ? std::move(base) : std::move(trend))
+        : encode_quality_model(data, sequence, lengths, ranks, alphabet_size, data.size(), model);
+    Bytes result{uint8_t(model), uint8_t(alphabet_size)};
+    result.insert(result.end(), alphabet.begin(), alphabet.end());
+    result.insert(result.end(), encoded.begin(), encoded.end());
+    return result;
+}
+
+Bytes decode_quality(const Bytes& data, const Bytes& sequence, const std::vector<size_t>& lengths) {
+    Cursor input(data);
+    auto mode = input.byte(), alphabet_size = input.byte();
+    require(mode <= uint8_t(QualityContext::trend) && alphabet_size > 0 && alphabet_size <= quality_symbols,
+            "invalid adaptive quality header");
+    auto model = QualityContext(mode);
+    Bytes alphabet;
+    for (unsigned i = 0; i < alphabet_size; ++i) {
+        auto score = input.byte();
+        require(score >= 33 && score <= 126 && (alphabet.empty() || score > alphabet.back()),
+                "invalid adaptive quality alphabet");
+        alphabet.push_back(score);
+    }
+    Bytes encoded(data.begin() + input.position(), data.end());
+    ArithmeticDecoder coder(encoded);
+    std::vector<QualityFrequencies> rows(quality_contexts(alphabet_size, model), QualityFrequencies(alphabet_size));
+    Bytes result;
+    result.reserve(sequence.size());
+    walk_qualities(sequence, lengths, sequence.size(), alphabet_size, model, [&](size_t, unsigned context) {
+        unsigned rank = rows[context].decode(coder);
+        result.push_back(alphabet[rank]);
+        return rank;
+    });
+    return result;
+}
+
 Bytes encode_general(const Bytes& data, Codec codec, unsigned /*level*/) {
     if (codec == Codec::raw) return data;
     if (codec == Codec::lzma) {

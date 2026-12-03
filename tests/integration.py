@@ -98,12 +98,108 @@ class Integration(unittest.TestCase):
 
     def test_zpaq_is_embedded_and_used(self):
         archive = self.roundtrip(fixture(), quality="zpaq", stem="zpaq")
+        self.assertEqual(struct.unpack_from("<I", archive.read_bytes(), 8)[0], 1)
         blocks, _ = frames(archive.read_bytes())
         self.assertEqual(blocks[0][2][3][0], 4)
 
     def test_empty_tiny_and_missing_final_newline(self):
         for i, content in enumerate((b"", b"@r\nA\n+\n!", b"@\n\n+\n\n", b"@\n\n+\n", fixture(8)[:-2])):
             self.roundtrip(content, stem=f"tiny-{i}")
+
+    def test_field_grouped_headers(self):
+        content = bytearray(fixture(160))
+        for i in range(40):
+            identifier = (b"alt\t" + b"x0" * 32 + f"{i:05}".encode()) if i % 2 else b""
+            content.extend(b"@" + identifier + b"\nA\r\n+" + identifier + b"\nI\r\n")
+        content = bytes(content[:-2])
+        source = self.root / "fields.fastq"
+        archive = self.root / "fields.mzq"
+        restored = self.root / "fields-restored.fastq"
+        source.write_bytes(content)
+        run("compress", source, archive, "--headers", "fields", "--block-size", 8192, "--threads", 3)
+        data = archive.read_bytes()
+        self.assertEqual(struct.unpack_from("<I", data, 8)[0], 2)
+        blocks, _ = frames(data)
+        self.assertGreater(len(blocks), 1)
+        self.assertTrue(any(block[2][1][0] == 5 for block in blocks))
+        run("test", archive, "--threads", 3)
+        run("decompress", archive, restored, "--threads", 3)
+        self.assertEqual(restored.read_bytes(), content)
+
+        source.write_bytes(b"@x\nA\n+\nI")
+        tiny = self.root / "fields-tiny.mzq"
+        run("compress", source, tiny, "--headers", "fields")
+        blocks, _ = frames(tiny.read_bytes())
+        self.assertEqual(blocks[0][2][1][0], 0)
+        run("test", tiny)
+
+    def test_adaptive_quality_selects_both_models(self):
+        rng = random.Random(514)
+        for model in (0, 1):
+            content = bytearray()
+            for i in range(90):
+                length = 100 + i % 23
+                sequence = bytes(rng.choices(b"ACGT", k=length))
+                if model == 0:
+                    quality = sequence.translate(bytes.maketrans(b"ACGT", b"!5I~"))
+                else:
+                    quality = (b"!" * 11 + b"I" * 13) * 6
+                    quality = quality[:length]
+                content.extend(f"@quality:{i:05}\n".encode() + sequence + b"\r\n+\n" + quality + b"\n")
+            # Include all 94 printable quality scores, then leave off the final newline.
+            content.extend(b"@all\n" + b"N" * 94 + b"\n+\n" + bytes(range(33, 127)))
+            source = self.root / f"adaptive-{model}.fastq"
+            archive = self.root / f"adaptive-{model}.mzq"
+            restored = self.root / f"adaptive-{model}-restored.fastq"
+            source.write_bytes(content)
+            run("compress", source, archive, "--quality", "adaptive", "--headers", "fields",
+                "--block-size", 16384, "--threads", 3)
+            data = archive.read_bytes()
+            self.assertEqual(struct.unpack_from("<I", data, 8)[0], 2)
+            blocks, _ = frames(data)
+            self.assertGreater(len(blocks), 1)
+            selected = [data[streams[3][3]] for _, _, streams in blocks if streams[3][0] == 6]
+            self.assertIn(model, selected)
+            run("test", archive, "--threads", 3)
+            run("decompress", archive, restored, "--threads", 3)
+            self.assertEqual(restored.read_bytes(), content)
+
+    def test_read_matching_preserves_offsets_and_edits(self):
+        rng = random.Random(815)
+        content = bytearray()
+        for group in range(8):
+            reference = bytes(rng.choices(b"ACGT", k=510))
+            for i in range(16):
+                shift = i % 9
+                sequence = bytearray(reference[shift:shift + 490])
+                sequence[130 + i] = ord("N")
+                sequence[260 - i] = ord("a")
+                content.extend(f"@group:{group}:{i}\n".encode() + sequence +
+                               b"\r\n+\n" + b"I" * len(sequence) + b"\r\n")
+        source = self.root / "matches.fastq"
+        context = self.root / "context.mzq"
+        matched = self.root / "matched.mzq"
+        restored = self.root / "matched-restored.fastq"
+        source.write_bytes(content[:-2])
+        options = ("--headers", "fields", "--quality", "adaptive", "--block-size", 32768, "--threads", 3)
+        run("compress", source, context, *options)
+        run("compress", source, matched, *options, "--sequence", "match")
+        context_blocks, _ = frames(context.read_bytes())
+        match_blocks, _ = frames(matched.read_bytes())
+        self.assertGreater(len(match_blocks), 1)
+        self.assertTrue(any(streams[2][0] == 7 for _, _, streams in match_blocks))
+        self.assertLess(sum(streams[2][2] for _, _, streams in match_blocks),
+                        sum(streams[2][2] for _, _, streams in context_blocks))
+        run("test", matched, "--threads", 3)
+        run("decompress", matched, restored, "--threads", 3)
+        self.assertEqual(restored.read_bytes(), content[:-2])
+
+        source.write_bytes(b"@single\n" + b"ACGT" * 32 + b"\n+\n" + b"I" * 128)
+        fallback = self.root / "match-fallback.mzq"
+        run("compress", source, fallback, "--sequence", "match")
+        blocks, _ = frames(fallback.read_bytes())
+        self.assertIn(blocks[0][2][2][0], (0, 2))
+        run("test", fallback)
 
     def test_many_blocks_and_large_single_record(self):
         archive = self.roundtrip(fixture(40), block_size=1024, stem="blocks")
@@ -204,10 +300,11 @@ class Integration(unittest.TestCase):
 
     def test_options(self):
         self.assertIn(b"MZPAQ 2.0.0", run("--help").stdout)
-        self.assertIn(b"mzpaq 2.0.0 (archive v1)", run("--version").stdout)
+        self.assertIn(b"mzpaq 2.0.0 (archives v1/v2)", run("--version").stdout)
         source = self.root / "source.fq"; source.write_bytes(fixture(1))
         for args in (("--level", "0"), ("--level", "4"), ("--block-size", "-1"),
-                     ("--block-size", "67108865"), ("--quality", "bad"), ("--unknown", "x"), ("--level",)):
+                     ("--block-size", "67108865"), ("--quality", "bad"), ("--headers", "bad"),
+                     ("--sequence", "bad"), ("--unknown", "x"), ("--level",)):
             run("compress", source, self.root / "bad.mzq", *args, ok=False)
             self.assertFalse((self.root / "bad.mzq").exists())
         for command in (("compress", source, self.root / "bad.mzq"),

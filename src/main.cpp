@@ -7,11 +7,13 @@ constexpr char version[] = "2.0.0";
 void help() {
     std::cout << "MZPAQ " << version << "\n"
         "Usage:\n"
-        "  mzpaq compress INPUT.fastq OUTPUT.mzq [--quality zpaq|lzma] [--level 1|2|3] [--block-size BYTES] [--threads N]\n"
+        "  mzpaq compress INPUT.fastq OUTPUT.mzq [--quality zpaq|lzma|adaptive] [--headers context|fields]\n"
+        "                 [--sequence context|match] [--level 1|2|3] [--block-size BYTES] [--threads N]\n"
         "  mzpaq decompress INPUT.mzq OUTPUT.fastq [--threads N]\n"
         "  mzpaq test INPUT.mzq [--threads N]\n"
         "  mzpaq --version\n\n"
         "Defaults: ZPAQ quality scores, DNA level 2, 8388608-byte block budget.\n"
+        "Field-grouped headers, adaptive quality scores, and read matching write archive v2.\n"
         "Block workers: 1 by default. Choose a positive count with --threads.\n"
         "Unwrapped four-line FASTQ only. Input and existing output files are preserved.\n";
 }
@@ -37,7 +39,7 @@ int main(int argc, char** argv) {
         if (argc == 1 || (argc == 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h"))) { help(); return 0; }
         std::string command = argv[1];
         if (command == "--version" && argc == 2) {
-            std::cout << "mzpaq " << version << " (archive v1)\n";
+            std::cout << "mzpaq " << version << " (archives v1/v2)\n";
             return 0;
         }
         if (command == "test") {
@@ -53,8 +55,16 @@ int main(int argc, char** argv) {
                 std::string flag = argv[i]; mzpaq::require(i + 1 < argc, "missing value for " + flag);
                 std::string value = argv[i + 1];
                 if (flag == "--quality") {
-                    mzpaq::require(value == "zpaq" || value == "lzma", "quality codec must be zpaq or lzma");
-                    options.quality = value == "zpaq" ? mzpaq::Codec::zpaq : mzpaq::Codec::lzma;
+                    if (value == "zpaq") options.quality = mzpaq::Codec::zpaq;
+                    else if (value == "lzma") options.quality = mzpaq::Codec::lzma;
+                    else if (value == "adaptive") options.quality = mzpaq::Codec::quality_adaptive;
+                    else throw std::runtime_error("quality codec must be zpaq, lzma, or adaptive");
+                } else if (flag == "--headers") {
+                    mzpaq::require(value == "context" || value == "fields", "header codec must be context or fields");
+                    options.headers = value == "context" ? mzpaq::Codec::headers : mzpaq::Codec::header_fields;
+                } else if (flag == "--sequence") {
+                    mzpaq::require(value == "context" || value == "match", "sequence mode must be context or match");
+                    options.match_reads = value == "match";
                 } else if (flag == "--level") {
                     auto n = number(value); mzpaq::require(n >= 1 && n <= 3, "level must be 1, 2, or 3"); options.level = unsigned(n);
                 } else if (flag == "--block-size") options.block_size = number(value);

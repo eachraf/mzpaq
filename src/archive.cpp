@@ -113,7 +113,8 @@ public:
         if (!directory_.empty()) std::filesystem::remove(directory_, ec);
     }
 };
-std::vector<size_t> header_lengths(const Bytes& meta, uint32_t count, uint64_t raw_size) {
+std::vector<size_t> header_lengths(const Bytes& meta, uint32_t count, uint64_t raw_size,
+                                   std::vector<size_t>* read_lengths) {
     require(count <= (raw_size + 1) / 6, "invalid record count");
     Cursor cursor(meta); std::vector<size_t> lengths;
     uint64_t total = 0;
@@ -122,6 +123,7 @@ std::vector<size_t> header_lengths(const Bytes& meta, uint32_t count, uint64_t r
         require(n <= raw_size && sequence <= raw_size, "invalid metadata length");
         total += n; require(total <= raw_size, "header length sum exceeds block size");
         lengths.push_back(size_t(n));
+        if (read_lengths) read_lengths->push_back(size_t(sequence));
         for (int j = 0; j < 4; ++j) require(cursor.byte() <= 2, "invalid line ending");
         auto mode = cursor.byte(); require(mode <= 2, "invalid separator mode");
         if (mode == 2) {
@@ -132,15 +134,17 @@ std::vector<size_t> header_lengths(const Bytes& meta, uint32_t count, uint64_t r
     cursor.end(); return lengths;
 }
 struct Encoded { Codec codec; uint64_t raw_size; Bytes bytes; };
+Encoded store_stream(const Bytes& data, Codec codec, Bytes bytes) {
+    if (bytes.size() >= data.size()) return {Codec::raw, data.size(), data};
+    return {codec, data.size(), std::move(bytes)};
+}
 Encoded pack(const Bytes& data, Codec codec, unsigned level, const std::vector<size_t>& lengths) {
     Bytes bytes;
     if (codec == Codec::headers) bytes = encode_headers(data, lengths);
+    else if (codec == Codec::header_fields) bytes = encode_header_fields(data, lengths);
     else if (codec == Codec::dna) bytes = encode_dna(data, level);
     else bytes = encode_general(data, codec, level);
-    // Tiny or incompressible streams may be stored directly. This is a container
-    // choice; DNA is never handed off to a general-purpose compressor.
-    if (bytes.size() >= data.size()) return {Codec::raw, data.size(), data};
-    return {codec, data.size(), std::move(bytes)};
+    return store_stream(data, codec, std::move(bytes));
 }
 struct PackedBlock {
     Bytes header, payload, raw;
@@ -148,18 +152,30 @@ struct PackedBlock {
 };
 PackedBlock pack_block(const std::vector<Record>& records, const Options& options) {
     auto raw = original(records); auto streams = split(records);
-    std::vector<size_t> lengths;
-    for (const auto& r: records) lengths.push_back(r.line[0].size() - 1);
+    std::vector<size_t> lengths, read_lengths;
+    for (const auto& r: records) {
+        lengths.push_back(r.line[0].size() - 1);
+        if (options.match_reads || options.quality == Codec::quality_adaptive) read_lengths.push_back(r.line[1].size());
+    }
     Bytes payload;
     auto append_stream = [&](const Bytes& data, Codec codec) {
         require(data.size() <= max_block, "stream exceeds block limit");
-        auto e = pack(data, codec, options.level, lengths);
+        auto e = codec == Codec::quality_adaptive
+            ? store_stream(data, codec, encode_quality(data, streams.sequence, read_lengths))
+            : pack(data, codec == Codec::dna_match ? Codec::dna : codec, options.level, lengths);
+        if (codec == Codec::dna_match) {
+            auto matched = encode_dna_matches(data, read_lengths);
+            if (!matched.empty() && matched.size() < e.bytes.size()) {
+                e.codec = codec;
+                e.bytes = std::move(matched);
+            }
+        }
         payload.push_back(uint8_t(e.codec)); put64(payload, e.raw_size); put64(payload, e.bytes.size());
         payload.insert(payload.end(), e.bytes.begin(), e.bytes.end());
     };
     append_stream(streams.metadata, Codec::lzma);
-    append_stream(streams.headers, Codec::headers);
-    append_stream(streams.sequence, Codec::dna);
+    append_stream(streams.headers, options.headers);
+    append_stream(streams.sequence, options.match_reads ? Codec::dna_match : Codec::dna);
     append_stream(streams.qualities, options.quality);
     require(payload.size() <= max_payload, "compressed block exceeds size limit");
     Bytes header; put32(header, block_tag); put64(header, raw.size());
@@ -178,23 +194,34 @@ struct DecodedBlock {
     uint32_t count;
     bool terminated;
 };
-DecodedBlock unpack_block(const Bytes& payload, const BlockInfo& info, unsigned level, unsigned quality) {
+DecodedBlock unpack_block(const Bytes& payload, const BlockInfo& info, unsigned level, Codec quality,
+                          bool extended_codecs) {
     require(crc32(payload) == info.payload_crc, "compressed block checksum mismatch");
-    Cursor p(payload); Streams s; std::vector<size_t> lengths;
+    Cursor p(payload); Streams s; std::vector<size_t> lengths, read_lengths;
     for (unsigned stream = 0; stream < 4; ++stream) {
         auto codec = Codec(p.byte()); auto n = get64(p), encoded_size = get64(p);
         require(n <= max_block && encoded_size <= max_payload, "invalid stream dimensions");
         require(codec == Codec::raw ||
             (stream == 0 && codec == Codec::lzma) ||
-            (stream == 1 && codec == Codec::headers) ||
-            (stream == 2 && codec == Codec::dna) ||
-            (stream == 3 && uint8_t(codec) == quality), "unexpected stream codec");
+            (stream == 1 && (codec == Codec::headers || (extended_codecs && codec == Codec::header_fields))) ||
+            (stream == 2 && (codec == Codec::dna || (extended_codecs && codec == Codec::dna_match))) ||
+            (stream == 3 && codec == quality), "unexpected stream codec");
         auto text = p.string(size_t(encoded_size)); Bytes encoded(text.begin(), text.end()), decoded;
         if (codec == Codec::headers) decoded = decode_headers(encoded, lengths);
+        else if (codec == Codec::header_fields) decoded = decode_header_fields(encoded, size_t(n), lengths);
         else if (codec == Codec::dna) decoded = decode_dna(encoded, size_t(n), level);
+        else if (codec == Codec::dna_match) decoded = decode_dna_matches(encoded, size_t(n), read_lengths);
+        else if (codec == Codec::quality_adaptive) {
+            require(n == s.sequence.size(), "quality size does not match sequence data");
+            decoded = decode_quality(encoded, s.sequence, read_lengths);
+        }
         else decoded = decode_general(encoded, codec, size_t(n));
         require(decoded.size() == n, "decoded stream size mismatch");
-        if (stream == 0) { s.metadata = std::move(decoded); lengths = header_lengths(s.metadata, info.count, info.raw_size); }
+        if (stream == 0) {
+            s.metadata = std::move(decoded);
+            lengths = header_lengths(s.metadata, info.count, info.raw_size,
+                                     extended_codecs ? &read_lengths : nullptr);
+        }
         else if (stream == 1) s.headers = std::move(decoded);
         else if (stream == 2) s.sequence = std::move(decoded);
         else s.qualities = std::move(decoded);
@@ -208,11 +235,16 @@ void decode_file(const std::filesystem::path& input, std::ostream* out, unsigned
     std::ifstream in(input, std::ios::binary); require(bool(in), "cannot open archive: " + input.string());
     auto bytes = read_checked(in, 28); Cursor header(bytes);
     require(header.string(8) == "MZPAQCPP", "not an MZPAQ C++ archive");
-    require(get32(header) == 1, "unsupported archive version");
-    unsigned level = get32(header), quality = get32(header);
+    auto version = get32(header);
+    require(version == 1 || version == 2, "unsupported archive version");
+    const bool extended_codecs = version == 2;
+    unsigned level = get32(header), quality_id = get32(header);
     uint64_t block_size = get64(header);
-    require(level >= 1 && level <= 3 && (quality == 3 || quality == 4) &&
+    require(level >= 1 && level <= 3 &&
+            (quality_id == uint8_t(Codec::lzma) || quality_id == uint8_t(Codec::zpaq) ||
+             (version == 2 && quality_id == uint8_t(Codec::quality_adaptive))) &&
             block_size >= 1024 && block_size <= max_block, "invalid archive options");
+    const auto quality = Codec(quality_id);
     Totals totals;
     bool previous_terminated = true;
     auto consume = [&](const DecodedBlock& block) {
@@ -241,8 +273,8 @@ void decode_file(const std::filesystem::path& input, std::ostream* out, unsigned
         require(info.raw_size > 0 && info.raw_size <= max_block && info.count > 0 &&
                 info.count <= (info.raw_size + 1) / 6 && info.payload_size <= max_payload, "invalid block dimensions");
         auto payload = read(in, size_t(info.payload_size));
-        work.submit([payload = std::move(payload), info, level, quality] {
-            return unpack_block(payload, info, level, quality);
+        work.submit([payload = std::move(payload), info, level, quality, extended_codecs] {
+            return unpack_block(payload, info, level, quality, extended_codecs);
         }, consume);
     }
 }
@@ -251,10 +283,15 @@ void compress_file(const std::filesystem::path& input, const std::filesystem::pa
     OrderedBlocks<PackedBlock> work(options.threads);
     require(options.level >= 1 && options.level <= 3, "level must be 1, 2, or 3");
     require(options.block_size >= 1024 && options.block_size <= max_block, "block size must be 1024..67108864 bytes");
-    require(options.quality == Codec::zpaq || options.quality == Codec::lzma, "invalid quality codec");
+    require(options.quality == Codec::zpaq || options.quality == Codec::lzma ||
+            options.quality == Codec::quality_adaptive, "invalid quality codec");
+    require(options.headers == Codec::headers || options.headers == Codec::header_fields, "invalid header codec");
     std::ifstream in(input, std::ios::binary); require(bool(in), "cannot open FASTQ: " + input.string());
     Output destination(output);
-    Bytes header; append(header, "MZPAQCPP"); put32(header, 1); put32(header, options.level);
+    const bool new_codec = options.match_reads || options.headers == Codec::header_fields ||
+                           options.quality == Codec::quality_adaptive;
+    Bytes header; append(header, "MZPAQCPP"); put32(header, new_codec ? 2 : 1);
+    put32(header, options.level);
     put32(header, uint8_t(options.quality)); put64(header, options.block_size); write_checked(destination.stream, header);
     Totals totals;
     auto consume = [&](PackedBlock& block) {

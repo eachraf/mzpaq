@@ -8,7 +8,7 @@ MZPAQ is a command-line tool for lossless FASTQ compression. It creates
 - Supports variable-length reads in standard four-line FASTQ files.
 - Preserves identifiers, separator comments, ambiguous bases, letter case,
   and line endings for byte-for-byte restoration.
-- Offers ZPAQ and LZMA quality-score compression and three DNA compression levels.
+- Offers ZPAQ, LZMA, and adaptive quality-score compression and three DNA compression levels.
 - Verifies archive integrity with the `test` command.
 
 ## Build
@@ -83,7 +83,9 @@ existing outputs.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--quality zpaq\|lzma` | `zpaq` | Quality-score codec. |
+| `--quality zpaq\|lzma\|adaptive` | `zpaq` | Lossless quality-score codec. |
+| `--headers context\|fields` | `context` | Identifier compression. Choose `fields` to group repeated identifier fields. |
+| `--sequence context\|match` | `context` | Choose `match` to try encoding reads against earlier reads in each block. |
 | `--level 1\|2\|3` | `2` | DNA compression level. |
 | `--block-size BYTES` | `8388608` | Target input block size, including record overhead. Accepts 1,024 to 67,108,864 bytes. |
 | `--threads N` | `1` | Maximum number of archive blocks to process concurrently. Takes a positive integer. |
@@ -92,6 +94,28 @@ Use `--quality lzma` to select LZMA quality-score compression.
 
 ```sh
 mzpaq compress reads.fastq reads.mzq --quality lzma
+```
+
+Use `--headers fields` to try field-grouped identifier compression on FASTQ
+with structured identifiers. Use `--quality adaptive` to select a quality-score
+model from a sample in each archive block. These options write archive v2
+files. Use a build that supports the selected option to verify or extract them.
+
+```sh
+mzpaq compress reads.fastq reads.mzq --headers fields --quality adaptive
+```
+
+Use `--sequence match` for a smaller archive when reads have substantial
+overlap. MZPAQ uses shared k-mers to prioritize which reads to compare.
+It tries both sequence encodings per block and keeps the smaller
+one. This can take longer to compress. Read order and original bytes are
+preserved. This mode writes archive v2.
+
+Larger blocks give the matcher more reads to compare and use more memory
+per worker. This example uses a 32 MiB block budget.
+
+```sh
+mzpaq compress reads.fastq reads.mzq --headers fields --quality adaptive --sequence match --block-size 33554432
 ```
 
 ### Parallel processing

@@ -26,7 +26,7 @@ import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
-CODECS = {0: "raw", 1: "header", 2: "dna", 3: "lzma", 4: "zpaq"}
+CODECS = {0: "raw", 1: "header", 2: "dna", 3: "lzma", 4: "zpaq", 5: "header-fields", 6: "quality-adaptive", 7: "dna-match"}
 
 
 def digest(path):

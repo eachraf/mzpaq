@@ -6,6 +6,8 @@ struct Options {
     uint64_t block_size = 8 * MiB;
     Codec quality = Codec::zpaq;
     unsigned threads = 1;
+    Codec headers = Codec::headers;
+    bool match_reads = false;
 };
 void compress_file(const std::filesystem::path& input, const std::filesystem::path& output, const Options& options);
 void decompress_file(const std::filesystem::path& input, const std::filesystem::path& output, unsigned threads = 1);
