@@ -8,7 +8,7 @@ MZPAQ is a command-line tool for lossless FASTQ compression. It creates
 - Supports variable-length reads in standard four-line FASTQ files.
 - Preserves identifiers, separator comments, ambiguous bases, letter case,
   and line endings for byte-for-byte restoration.
-- Offers ZPAQ, LZMA, and adaptive quality-score compression and three DNA compression levels.
+- Offers ZPAQ, LZMA, and adaptive quality-score compression, plus optional read matching.
 - Verifies archive integrity with the `test` command.
 
 ## Build
@@ -83,50 +83,45 @@ existing outputs.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--quality zpaq\|lzma\|adaptive` | `zpaq` | Lossless quality-score codec. |
-| `--headers context\|fields` | `context` | Identifier compression. Choose `fields` to group repeated identifier fields. |
-| `--sequence context\|match\|dictionary` | `context` | Sequence codec selection. `dictionary` also tries shared templates within each block. |
+| `--quality zpaq\|lzma\|adaptive` | `zpaq` | Lossless quality-score compression. |
+| `--headers context\|fields` | `context` | FASTQ identifier compression. |
+| `--sequence context\|match\|match-rc\|dictionary\|grouped` | `context` | DNA sequence compression. |
 | `--level 1\|2\|3` | `2` | DNA compression level. |
 | `--block-size BYTES` | `8388608` | Target input block size, including record overhead. Accepts 1,024 to 67,108,864 bytes. |
 | `--threads N` | `1` | Maximum number of archive blocks to process concurrently. Takes a positive integer. |
 
-Use `--quality lzma` to select LZMA quality-score compression.
+### Choosing options for your reads
 
-```sh
-mzpaq compress reads.fastq reads.mzq --quality lzma
+| Option | When to try it |
+| --- | --- |
+| `--sequence context` | General-purpose compression and inputs with little read overlap. Start here for a new dataset. |
+| `--sequence match` | High-coverage or repeat-rich data with overlapping reads. Start here for plant datasets with substantial overlap. |
+| `--sequence match-rc` | Overlapping reads from both strands when archive size matters and you can spend more time compressing. |
+| `--sequence dictionary` | Experimental comparison on inputs with many near-identical reads or shared templates. Try it on a sample first. |
+| `--sequence grouped` | Experimental comparison on strongly overlapping reads. Try it on a sample to see whether the extra compression work pays off. |
+| `--headers fields` | Structured identifiers with recurring fields, such as Illumina instrument, run, and lane identifiers. Use `context` for general-purpose identifier compression. |
+| `--quality adaptive` | Quality patterns that vary across blocks or reads. Try it when archive size is the priority. |
+| `--quality zpaq` or `--quality lzma` | Use ZPAQ as the general-purpose default. Try LZMA when comparing quality-score size and time on your own reads. |
+
+All modes restore the original FASTQ bytes and read order. The default
+settings write version 1 archives. Field-based headers, adaptive qualities, and
+sequence matching modes write version 2. Use the current build to verify and
+extract version 2 archives.
+
+For overlapping reads, start with `match`, field-based headers, adaptive
+qualities, and a 32 MiB block budget. Larger blocks give the matcher more reads
+to compare and use more memory per worker.
+
+Windows PowerShell
+
+```powershell
+.\build\mzpaq.exe compress reads.fastq reads.mzq --headers fields --quality adaptive --sequence match --block-size 33554432
 ```
 
-Use `--headers fields` to try field-grouped identifier compression on FASTQ
-with structured identifiers. Use `--quality adaptive` to select a quality-score
-model from a sample in each archive block. These options write archive v2
-files. Use a build that supports the selected option to verify or extract them.
+Linux
 
 ```sh
-mzpaq compress reads.fastq reads.mzq --headers fields --quality adaptive
-```
-
-Use `--sequence match` for a smaller archive when reads have substantial
-overlap. MZPAQ uses shared k-mers to prioritize which reads to compare.
-It tries both sequence encodings per block and keeps the smaller
-one. This can take longer to compress. Read order and original bytes are
-preserved. This mode writes archive v2.
-
-Larger blocks give the matcher more reads to compare and use more memory
-per worker. This example uses a 32 MiB block budget.
-
-```sh
-mzpaq compress reads.fastq reads.mzq --headers fields --quality adaptive --sequence match --block-size 33554432
-```
-
-The plant-compression branch also offers experimental `--sequence dictionary`.
-It tries templates from anywhere in the block, including reverse-complement
-matches. It preserves the FASTQ bytes and read order and keeps the smallest
-sequence stream from the context, match, and dictionary trials. The extra trial
-can increase compression time and memory use. Archives that use the dictionary
-codec require a build that supports it.
-
-```sh
-mzpaq compress reads.fastq reads.mzq --headers fields --quality adaptive --sequence dictionary --block-size 33554432
+./build-linux/mzpaq compress reads.fastq reads.mzq --headers fields --quality adaptive --sequence match --block-size 33554432
 ```
 
 ### Parallel processing

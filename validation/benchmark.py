@@ -27,7 +27,7 @@ import zlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 CODECS = {0: "raw", 1: "header", 2: "dna", 3: "lzma", 4: "zpaq", 5: "header-fields",
-          6: "quality-adaptive", 7: "dna-match", 8: "dna-dictionary"}
+          6: "quality-adaptive", 7: "dna-match", 8: "dna-dictionary", 9: "dna-grouped", 10: "dna-match-rc"}
 
 
 def digest(path):
@@ -245,7 +245,7 @@ def save_report(run, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sample-mib", type=int, default=16)
-    parser.add_argument("--compare-sequences", action="store_true", help="compare context, match, and dictionary modes")
+    parser.add_argument("--compare-sequences", action="store_true", help="compare all sequence modes")
     parser.add_argument("--block-size", type=int, help="MZPAQ block budget in bytes (8 MiB or 32 MiB in sequence comparison)")
     parser.add_argument("--threads", type=int, default=1, help="MZPAQ worker count")
     default_exe = ROOT / ("build/mzpaq.exe" if os.name == "nt" else "build-linux/mzpaq")
@@ -294,7 +294,7 @@ def main():
         process = subprocess.run([str(getattr(args, option)), "--version"], capture_output=True, timeout=30, check=True)
         result["tool_versions"]["mzpaq" if option == "exe" else option] = process.stdout.decode(errors="replace").splitlines()[0]
     if args.compare_sequences:
-        configs = [(f"mzpaq-{mode}", "adaptive", 2, mode) for mode in ("context", "match", "dictionary")]
+        configs = [(f"mzpaq-{mode}", "adaptive", 2, mode) for mode in ("context", "match", "match-rc", "dictionary", "grouped")]
     else:
         configs = (("mzpaq-zpaq-l2", "zpaq", 2, None), ("mzpaq-lzma-l2", "lzma", 2, None),
                    ("mzpaq-lzma-l3", "lzma", 3, None), ("gzip-6", None, None, None), ("xz-6", None, None, None))

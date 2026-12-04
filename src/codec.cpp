@@ -612,35 +612,75 @@ void restore_read_delta(Cursor& control, Bytes& result, size_t first, size_t len
     }
     copy_literals(child + overlap, length - child_start - overlap);
 }
-}
-
-Bytes encode_dna_matches(const Bytes& data, const std::vector<size_t>& lengths) {
-    auto offsets = sequence_offsets(lengths, data.size());
-    if (lengths.size() < 2 || data.empty()) return {};
-    std::vector<SeedBucket> seeds(size_t(1) << 17);
-    AlignmentVotes votes;
+struct MatchStreams {
     Bytes control, literals;
-    for (size_t read = 0; read < lengths.size(); ++read) {
+
+    void append(const Bytes& data, const std::vector<size_t>& offsets, size_t read,
+                const ReadMatch& match, bool both_strands = false, const uint8_t* reversed = nullptr) {
         const auto first = offsets[read], last = offsets[read + 1];
-        const auto match = find_read_match(data.data() + first, lengths[read], uint32_t(read + 1),
-                                           data, offsets, seeds, votes);
         if (match.overlap == 0) {
             varint(control, 0);
             literals.insert(literals.end(), data.begin() + first, data.begin() + last);
-        } else {
-            varint(control, read - match.parent);
-            store_read_delta(control, literals, data.data() + first, lengths[read],
-                             data.data() + offsets[match.parent], match);
+            return;
         }
-        index_read(seeds, data.data() + first, lengths[read], uint32_t(read));
+        const auto distance = read - match.parent;
+        varint(control, both_strands ? distance * 2 + (reversed != nullptr) : distance);
+        store_read_delta(control, literals, reversed ? reversed : data.data() + first, last - first,
+                         data.data() + offsets[match.parent], match);
     }
-    return pack_sequence_transform({}, control, literals);
+};
+
+Bytes encode_matches(const Bytes& data, const std::vector<size_t>& lengths, Bytes layout,
+                     Bytes* forward_trial = nullptr) {
+    auto offsets = sequence_offsets(lengths, data.size());
+    if (lengths.size() < 2 || data.empty()) return {};
+    const bool both_strands = forward_trial != nullptr;
+    MatchStreams streams;
+    std::vector<ReadMatch> forward_matches;
+    if (both_strands) forward_matches.reserve(lengths.size());
+    {
+        std::vector<SeedBucket> seeds(size_t(1) << 17);
+        AlignmentVotes votes;
+        Bytes reverse_sequence;
+        for (size_t read = 0; read < lengths.size(); ++read) {
+            const auto length = lengths[read];
+            const auto* sequence = data.data() + offsets[read];
+            // The vote table needs a distinct stamp for each orientation.
+            const auto read_number = uint32_t(read + 1) * (both_strands ? 2 : 1);
+            auto match = find_read_match(sequence, length, read_number, data, offsets, seeds, votes);
+            if (both_strands) forward_matches.push_back(match);
+            const uint8_t* reversed = nullptr;
+            const auto saving = match.overlap - 2 * match.mismatches;
+            if (both_strands && read > 0 && length >= seed_length && saving < length) {
+                reverse_sequence.resize(length);
+                copy_template(sequence, length, 0, length, reverse_sequence.data(), true);
+                const auto opposite = find_read_match(reverse_sequence.data(), length, read_number + 1,
+                                                      data, offsets, seeds, votes);
+                if (opposite.overlap - 2 * opposite.mismatches > saving) {
+                    match = opposite;
+                    reversed = reverse_sequence.data();
+                }
+            }
+            streams.append(data, offsets, read, match, both_strands, reversed);
+            index_read(seeds, sequence, length, uint32_t(read));
+        }
+    }
+    auto encoded = pack_sequence_transform(std::move(layout), streams.control, streams.literals);
+    if (both_strands) {
+        // Reuse the buffers so only one trial's literals are held at a time.
+        streams.control.clear();
+        streams.literals.clear();
+        for (size_t read = 0; read < lengths.size(); ++read) {
+            streams.append(data, offsets, read, forward_matches[read]);
+        }
+        *forward_trial = pack_sequence_transform({}, streams.control, streams.literals);
+    }
+    return encoded;
 }
 
-Bytes decode_dna_matches(const Bytes& data, size_t size, const std::vector<size_t>& lengths) {
+Bytes decode_matches(const Bytes& transform, Cursor& layout, size_t size, const std::vector<size_t>& lengths,
+                     bool both_strands = false) {
     auto offsets = sequence_offsets(lengths, size);
-    auto transform = unpack_sequence_transform(data);
-    Cursor layout(transform);
     auto commands = read_match_commands(layout);
     Cursor control(commands);
     size_t literal = layout.position();
@@ -651,8 +691,10 @@ Bytes decode_dna_matches(const Bytes& data, size_t size, const std::vector<size_
         literal += count;
     };
     for (size_t read = 0; read < lengths.size(); ++read) {
-        auto distance = control.integer();
-        require(distance <= read, "invalid read match distance");
+        const auto code = control.integer();
+        const auto distance = both_strands ? code / 2 : code;
+        const bool reverse = both_strands && (code & 1);
+        require(distance <= read && (distance != 0 || !reverse), "invalid read match distance");
         const size_t first = offsets[read], length = lengths[read];
         if (distance == 0) {
             copy_literals(first, length);
@@ -661,9 +703,125 @@ Bytes decode_dna_matches(const Bytes& data, size_t size, const std::vector<size_
         const size_t parent = read - size_t(distance);
         restore_read_delta(control, result, first, length, result.data() + offsets[parent],
                            lengths[parent], false, copy_literals);
+        if (reverse) {
+            auto start = result.begin() + first;
+            auto end = start + length;
+            std::reverse(start, end);
+            std::transform(start, end, start, complement);
+        }
     }
     control.end();
     require(literal == transform.size(), "unexpected read match literals");
+    return result;
+}
+
+struct GroupedRead {
+    size_t index;
+    uint64_t key = std::numeric_limits<uint64_t>::max();
+    bool reverse = false;
+};
+
+GroupedRead grouping_key(const uint8_t* sequence, size_t length, size_t index) {
+    constexpr unsigned kmer = 19;
+    constexpr uint64_t mask = (uint64_t(1) << (2 * kmer)) - 1;
+    GroupedRead read{index};
+    uint64_t forward = 0, reverse = 0;
+    unsigned valid = 0;
+    for (size_t pos = 0; pos < length; ++pos) {
+        int base = base_code(sequence[pos]);
+        if (base < 0) {
+            valid = 0;
+            continue;
+        }
+        forward = ((forward << 2) | unsigned(base)) & mask;
+        reverse = (reverse >> 2) | (uint64_t(3 - base) << (2 * (kmer - 1)));
+        if (valid < kmer) ++valid;
+        if (valid == kmer) {
+            const auto key = hash_context(std::min(forward, reverse));
+            if (key < read.key) {
+                read.key = key;
+                read.reverse = reverse < forward;
+            }
+        }
+    }
+    return read;
+}
+}
+
+Bytes encode_dna_matches(const Bytes& data, const std::vector<size_t>& lengths) {
+    return encode_matches(data, lengths, {});
+}
+
+Bytes decode_dna_matches(const Bytes& data, size_t size, const std::vector<size_t>& lengths) {
+    auto transform = unpack_sequence_transform(data);
+    Cursor layout(transform);
+    return decode_matches(transform, layout, size, lengths);
+}
+
+DnaMatchTrials encode_dna_match_trials(const Bytes& data, const std::vector<size_t>& lengths) {
+    DnaMatchTrials trials;
+    trials.both_strands = encode_matches(data, lengths, {}, &trials.forward);
+    return trials;
+}
+
+Bytes decode_dna_matches_rc(const Bytes& data, size_t size, const std::vector<size_t>& lengths) {
+    auto transform = unpack_sequence_transform(data);
+    Cursor layout(transform);
+    return decode_matches(transform, layout, size, lengths, true);
+}
+
+Bytes encode_dna_grouped(const Bytes& data, const std::vector<size_t>& lengths) {
+    if (lengths.size() < 2 || data.empty()) return {};
+    const auto offsets = sequence_offsets(lengths, data.size());
+    std::vector<GroupedRead> order;
+    order.reserve(lengths.size());
+    for (size_t read = 0; read < lengths.size(); ++read) {
+        order.push_back(grouping_key(data.data() + offsets[read], lengths[read], read));
+    }
+    std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
+
+    Bytes layout, reordered(data.size());
+    std::vector<size_t> ordered_lengths;
+    ordered_lengths.reserve(lengths.size());
+    size_t offset = 0;
+    for (const auto& read: order) {
+        const size_t length = lengths[read.index];
+        varint(layout, uint64_t(read.index) * 2 + read.reverse);
+        ordered_lengths.push_back(length);
+        copy_template(data.data() + offsets[read.index], length, 0, length,
+                      reordered.data() + offset, read.reverse);
+        offset += length;
+    }
+    return encode_matches(reordered, ordered_lengths, std::move(layout));
+}
+
+Bytes decode_dna_grouped(const Bytes& data, size_t size, const std::vector<size_t>& lengths) {
+    require(size > 0 && lengths.size() >= 2, "invalid grouped sequence size");
+    const auto offsets = sequence_offsets(lengths, size);
+    auto transform = unpack_sequence_transform(data);
+    Cursor layout(transform);
+    std::vector<bool> seen(lengths.size());
+    std::vector<size_t> order, ordered_lengths;
+    order.reserve(lengths.size());
+    ordered_lengths.reserve(lengths.size());
+    for (size_t read = 0; read < lengths.size(); ++read) {
+        const auto code = layout.integer();
+        const auto index = code / 2;
+        require(index < lengths.size() && !seen[size_t(index)], "invalid grouped sequence permutation");
+        seen[size_t(index)] = true;
+        ordered_lengths.push_back(lengths[size_t(index)]);
+        order.push_back(size_t(code));
+    }
+    auto reordered = decode_matches(transform, layout, size, ordered_lengths);
+    Bytes result(size);
+    size_t offset = 0;
+    for (const auto code: order) {
+        const auto index = code / 2;
+        const auto length = lengths[index];
+        copy_template(reordered.data() + offset, length, 0, length,
+                      result.data() + offsets[index], (code & 1) != 0);
+        offset += length;
+    }
     return result;
 }
 

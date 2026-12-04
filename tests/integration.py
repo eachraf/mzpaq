@@ -239,6 +239,63 @@ class Integration(unittest.TestCase):
         self.assertIn(blocks[0][2][2][0], (0, 2))
         run("test", fallback)
 
+    def test_grouped_sequences_restore_read_order_and_strands(self):
+        rng = random.Random(887)
+        complement = bytes.maketrans(b"ACGTacgt", b"TGCAtgca")
+        content = bytearray()
+        for group in range(4):
+            reads = []
+            for i in range(16):
+                sequence = bytes(rng.choices(b"ACGTacgt", k=130 + i)) + b"NRY"
+                reads.extend((sequence, sequence.translate(complement)[::-1]))
+            rng.shuffle(reads)
+            for i, sequence in enumerate(reads):
+                content.extend(f"@group:{group}:{i}\r\n".encode() + sequence + b"\n+\r\n" +
+                               bytes([33 + i]) * len(sequence) + b"\r\n")
+        source = self.root / "grouped.fastq"
+        matched = self.root / "group-control.mzq"
+        grouped = self.root / "grouped.mzq"
+        restored = self.root / "grouped-restored.fastq"
+        source.write_bytes(content[:-2])
+        options = ("--quality", "adaptive", "--headers", "fields", "--threads", 3, "--block-size", 10500)
+        run("compress", source, matched, *options, "--sequence", "match")
+        run("compress", source, grouped, *options, "--sequence", "grouped")
+        blocks, _ = frames(grouped.read_bytes())
+        self.assertGreater(len(blocks), 1)
+        self.assertTrue(any(streams[2][0] == 9 for _, _, streams in blocks))
+        self.assertLess(grouped.stat().st_size, matched.stat().st_size)
+        run("test", grouped, "--threads", 3)
+        run("decompress", grouped, restored, "--threads", 2)
+        self.assertEqual(restored.read_bytes(), content[:-2])
+
+    def test_reverse_complement_matches_restore_original_reads(self):
+        rng = random.Random(731)
+        complement = bytes.maketrans(b"ACGTacgt", b"TGCAtgca")
+        content = bytearray()
+        for index in range(72):
+            parent = bytes(rng.choices(b"ACGTacgt", k=179))
+            child = b"NcG" + parent[13:-4].translate(complement)[::-1] + b"aR"
+            child = child[:71] + b"Y" + child[72:]
+            reads = (parent, child, child[9:-4]) if index % 2 == 0 else (child, parent, parent[9:-4])
+            for offset, sequence in enumerate(reads):
+                content.extend(f"@strand:{index}:{offset}\r\n".encode() + sequence + b"\n+\r\n" +
+                               bytes([40 + offset]) * len(sequence) + b"\r\n")
+        source = self.root / "strand.fastq"
+        matched = self.root / "strand-match.mzq"
+        both_strands = self.root / "strand-match-rc.mzq"
+        restored = self.root / "strand-restored.fastq"
+        source.write_bytes(content[:-2])
+        options = ("--quality", "adaptive", "--headers", "fields", "--threads", 3, "--block-size", 25000)
+        run("compress", source, matched, *options, "--sequence", "match")
+        run("compress", source, both_strands, *options, "--sequence", "match-rc")
+        blocks, _ = frames(both_strands.read_bytes())
+        self.assertGreater(len(blocks), 1)
+        self.assertTrue(any(streams[2][0] == 10 for _, _, streams in blocks))
+        self.assertLess(both_strands.stat().st_size, matched.stat().st_size)
+        run("test", both_strands, "--threads", 3)
+        run("decompress", both_strands, restored, "--threads", 2)
+        self.assertEqual(restored.read_bytes(), content[:-2])
+
     def test_many_blocks_and_large_single_record(self):
         archive = self.roundtrip(fixture(40), block_size=1024, stem="blocks")
         blocks, _ = frames(archive.read_bytes())

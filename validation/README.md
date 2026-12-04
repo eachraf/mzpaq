@@ -43,8 +43,9 @@ On Windows, `results.json` also includes peak working set and CPU time.
 
 ## Compare sequence codecs
 
-On the plant-compression branch, `--compare-sequences` compares context, match,
-and dictionary mode on the same reads. It uses a 32 MiB block budget by default.
+`--compare-sequences` compares context, match,
+reverse-complement match, dictionary, and grouped modes on the same reads. It
+uses a 32 MiB block budget by default.
 The report includes sequence bits per base, whole-archive size, time, and
 SHA-256 verification. The sequence size includes dictionary and edit data.
 
@@ -58,4 +59,34 @@ Linux
 
 ```sh
 python3 validation/benchmark.py --compare-sequences --input ./reads.fastq --sample-mib 128 --threads 3
+```
+
+## Simulate and benchmark plant reads
+
+`plant_ngs_benchmark.py` takes a single FASTA interval and simulates
+single-end FASTQ at fixed read length and coverage. It records the random seed,
+reference and FASTQ hashes, and the number of repeated canonical 31-mer windows.
+Each codec must restore the same FASTQ bytes. The report records archive sizes,
+compressed sequence size where available, and elapsed times.
+
+```sh
+python3 validation/plant_ngs_benchmark.py --reference region.fasta --coverage 30 --threads 1 \
+  --spring SPRING-1-1-1 /path/to/spring
+```
+
+Use `--grouped` or `--match-rc` to include either experimental sequence mode. Use
+`--spring2 SPRING2-1-4-0 /path/to/spring2` to compare with SPRING2 as a separate
+codec. Use `--mzpaq` to select a different MZPAQ build.
+
+## Compare repeat-enriched real reads
+
+`repeat_enrichment.py` keeps real reads with at least three distinct canonical
+19-mers that occur at least four times in the supplied reference interval. It
+samples a zero-hit control with the same read-length counts from the same FASTQ,
+preserves the input order in both subsets, and records their SHA-256 hashes.
+The criteria measure sequence similarity to the reference repeat panel.
+
+```sh
+python3 validation/repeat_enrichment.py --reference staged-region.fasta \
+  --fastq staged-reads.fastq --output repeat-samples
 ```
